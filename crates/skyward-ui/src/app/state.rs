@@ -18,9 +18,21 @@ pub struct State {
     pub screen_off: usize,
     /// The first screen is not drawn, so the pages come up at once.
     pub no_splash: bool,
-    /// The time zone the clock and the times on the pages keep, by its
-    /// place in [`TIME_ZONES`].
+    /// The clock and the times on the pages keep the time zone the
+    /// installed system is set to, where that is known.
+    pub follow_system_zone: bool,
+    /// The time zone chosen on its pages, by its place in [`TIME_ZONES`],
+    /// which the clock keeps while the system's is not followed or not
+    /// known.
     pub time_zone: usize,
+    /// The time zone the installed system is set to, as far as it is
+    /// known: read from the data partition once it opens, and until then
+    /// the one read at an earlier start, or the one the system is built to
+    /// start in.
+    pub system_zone: Option<SystemZone>,
+    /// The time, in Unix seconds and to the minute, at which the time zone
+    /// pages tell how far each zone is from UTC.
+    pub now: i64,
     pub vibrate: bool,
     /// How strongly the motor taps, from 0 at the slider's left end to 1
     /// at its right.
@@ -62,7 +74,7 @@ pub struct State {
     pub mounts: Result<Vec<MountRow>, String>,
     pub mount_failure: Option<MountFailure>,
     /// Which of [`BACKUP_PARTS`] a backup takes.
-    pub backup: [bool; 4],
+    pub backup: [bool; 5],
     /// Where a backup goes.
     pub backup_to: Place,
     pub compress: bool,
@@ -71,7 +83,7 @@ pub struct State {
     pub backups: Vec<BackupEntry>,
     /// The backup the restore page shows, as it was found, and which of its
     /// parts to restore.
-    pub restore: Option<(BackupEntry, [bool; 4])>,
+    pub restore: Option<(BackupEntry, [bool; 5])>,
     /// Backing up or restoring under way, or how it last ended.
     pub backup_job: Option<BackupJob>,
     /// Which logs to export: the recovery's, the kernel's.
@@ -204,7 +216,10 @@ impl Default for State {
             // Two minutes.
             screen_off: 3,
             no_splash: false,
-            time_zone: 0,
+            follow_system_zone: true,
+            time_zone: listed(FIRST_ZONE).expect("the first zone is one listed"),
+            system_zone: None,
+            now: 0,
             vibrate: true,
             vibration: SLIDER_START,
             file_transfer: true,
@@ -224,7 +239,7 @@ impl Default for State {
             reflash: None,
             mounts: Ok(Vec::new()),
             mount_failure: None,
-            backup: [true, true, false, true],
+            backup: [true, true, false, false, true],
             backup_to: Place::Storage,
             compress: false,
             verify: true,

@@ -1,4 +1,9 @@
 {
+  "upstream": {
+    "repository": "https://github.com/kirklin/skyward",
+    "version": "v0.5.2",
+    "commit": "f1a8297f1a452ba323e48510a1a65bfd5af1552e"
+  },
   "integrated": {
     "repository": "https://github.com/Goldzxcbug/skyward",
     "commit": "ff1b0e8ebc08a79573067c0e3b5cedbb4e9803b3"

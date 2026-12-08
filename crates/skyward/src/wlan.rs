@@ -48,6 +48,9 @@ const WIFI: u32 = 1010;
 /// that has just been powered on.
 const INTERFACE_WAIT: Duration = Duration::from_secs(60);
 
+/// How often the interface is looked for, and asked to be taken up.
+const INTERFACE_POLL: Duration = Duration::from_millis(100);
+
 /// How long the supplicant may take to open its control socket.
 const SOCKET_WAIT: Duration = Duration::from_secs(10);
 
@@ -1046,52 +1049,59 @@ fn bring_up(cfg: &Config, modules: &[PathBuf]) -> Result<()> {
         for w in &cfg.writes {
             fs::write(&w.path, &w.value).with_context(|| format!("write {} to {}", w.value, w.path))?;
         }
-        let until = Instant::now() + INTERFACE_WAIT;
-        while !net.exists() {
-            ensure!(Instant::now() < until, "the driver made no {} in {} seconds", cfg.interface, INTERFACE_WAIT.as_secs());
-            thread::sleep(Duration::from_millis(100));
+    }
+    let until = Instant::now() + INTERFACE_WAIT;
+    while !net.exists() {
+        ensure!(Instant::now() < until, "the driver made no {} in {} seconds", cfg.interface, INTERFACE_WAIT.as_secs());
+        thread::sleep(INTERFACE_POLL);
+    }
+    // The driver makes its interface before it will take it up: on a cold
+    // start it is still handing the chip its firmware, and the open answers
+    // busy until that ends, seconds after the interface appears. Waiting
+    // for the interface alone left the first try to fail, and the screen to
+    // say so until the WLAN was asked for a second time.
+    loop {
+        match iface::set_up(&cfg.interface, true) {
+            Ok(()) => return Ok(()),
+            Err(e) if !still_coming_up(&e) || Instant::now() >= until => return Err(e),
+            Err(_) => thread::sleep(INTERFACE_POLL),
         }
     }
-    iface::set_up(&cfg.interface, true)
 }
 
-/// Put a file the driver asks for where the firmware loader looks. A file
-/// the phone does not have is left out: the driver goes on with what it
-/// has of its own, and the settings one carries are not worth the driver
-/// never starting at all.
+/// Whether what the driver answered says it has the interface but is not
+/// ready to have it taken up yet.
+fn still_coming_up(e: &anyhow::Error) -> bool {
+    e.chain().filter_map(|c| c.downcast_ref::<std::io::Error>()).any(|io| io.raw_os_error() == Some(libc::EBUSY))
+}
+
+/// Put a file the driver asks for where the firmware loader looks. One the
+/// phone may be without is passed over where the phone has none, and the
+/// loader then tells the driver so, as it does in the phone's own system.
 fn place(file: &Firmware) -> Result<()> {
     let to = Path::new(FIRMWARE).join(&file.name);
     let dir = to.parent().expect("a firmware file is in a folder");
     fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
+    let held = |path: &Path| match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if file.optional && e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
     let bytes = match &file.partition {
-        None => match fs::read(&file.path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                skyward_sys::kmsg(&format!("{} is not there; the driver goes without it", file.path))?;
-                return Ok(());
-            }
-            Err(e) => return Err(e).with_context(|| format!("read {}", file.path)),
-        },
+        None => held(Path::new(&file.path)).with_context(|| format!("read {}", file.path))?,
         Some(partition) => {
             let at = Path::new(PARTITIONS).join(partition);
             fs::create_dir_all(&at).with_context(|| format!("make {}", at.display()))?;
             skyward_block::mount::mount_ro(&Path::new(skyward_block::BY_NAME).join(partition), &at)?;
-            let from = at.join(&file.path);
-            let read: Result<Option<Vec<u8>>> = match from.exists() {
-                true => fs::read(&from).map(Some).with_context(|| format!("read {} on {partition}", file.path)),
-                false => {
-                    skyward_sys::kmsg(&format!("{} is not on {partition}; the driver goes without it", file.path))?;
-                    Ok(None)
-                }
-            };
+            let read = held(&at.join(&file.path)).with_context(|| format!("read {} on {partition}", file.path));
             skyward_block::mount::umount(&at)?;
-            match read? {
-                Some(bytes) => bytes,
-                None => return Ok(()),
-            }
+            read?
         }
     };
-    fs::write(&to, bytes).with_context(|| format!("write {}", to.display()))
+    match bytes {
+        Some(bytes) => fs::write(&to, bytes).with_context(|| format!("write {}", to.display())),
+        None => skyward_sys::kmsg(&format!("the phone has no {}, and the driver starts without it", file.path)),
+    }
 }
 
 /// Start the supplicant on the interface, and wait for its control socket.

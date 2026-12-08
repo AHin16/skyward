@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
 use skyward_config::DeviceConfig;
 use skyward_info::{Battery, Boot, Charge, Cpu, DeviceInfo, PatchLevel, Storage};
-use skyward_install::{Failure, ImageKind, Outcome, Ramdisk, Reflash, Refusal, Stage};
+use skyward_install::{Failure, Filesystem, ImageKind, Outcome, Place as FlashPlace, Ramdisk, Reflash, Refusal, Stage, Target as FlashTarget};
 use skyward_net::download::{Failure as DownloadFailure, Progress};
 use skyward_net::github::{Build, Newest};
 use skyward_net::reach::Reach;
@@ -12,12 +12,14 @@ use skyward_systems::{Named, Other, Overview, Who};
 use skyward_ui::app::{
     Action, Adding, App, Asked, BackupAt, BackupEnd, BackupEntry, BackupJob, BackupRefusal, Choice, Clip, Damage, Data, DownloadEnd,
     DownloadJob, EraseStop, Field, FileKind, FileOp, FileRow, FileTask, FsAction, FsRow, Have, Held, Install, ItemEnd, JobEnd, Key, Keys,
-    MountFailure, MountRow, Part, PartKind, PartStop, Pick, Place, Screen, SkywardEnd, SkywardJob, SkywardStage, Source, SystemChoice,
-    SystemsWork, TermEnd, Touch, UsbDrive, UsbLink, SCREEN_OFF,
+    MountFailure, MountRow, Part, PartKind, PartStop, Pick, Place, Region, Screen, SkywardEnd, SkywardJob, SkywardStage, Source, State,
+    SystemChoice, SystemsWork, TermEnd, Touch, UsbDrive, UsbLink, SCREEN_OFF, listed,
 };
+use skyward_ui::canvas::Drawn;
 use skyward_ui::widgets::{self, Bar, Bolt, Cap, Layer};
 use skyward_ui::{editor, fmt, pages, Canvas, Ctx, Fonts, Lang, Theme};
 use skyward_vab::{BootSlots, FailureCode, Hold, Slot, SnapshotState, Standing};
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
@@ -134,6 +136,7 @@ fn main() -> Result<()> {
         None => Lang::Hans,
     };
     LANG.set(lang).expect("the language is chosen once");
+    skyward_ui::canvas::watch_texts();
 
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let font_path = font_path()?;
@@ -142,7 +145,7 @@ fn main() -> Result<()> {
     for (tag, min, def, max) in fonts.axes() {
         eprintln!("axis {tag}: {min}..{max} (default {def})");
     }
-    if args.iter().any(|arg| arg == "--tablet") {
+    if args.iter().any(|arg| arg == "--erhai") {
         return tablet_preview(&root, &out, &fonts);
     }
 
@@ -161,6 +164,13 @@ fn main() -> Result<()> {
         Some("--match") => {
             let probes = args.get(3).ok_or_else(|| anyhow!("--match needs a probe file"))?;
             return matcher::run(&fonts, Path::new(probes));
+        }
+        Some("--tablet") => {
+            let panel = match args.get(3).filter(|a| !a.starts_with("--")) {
+                Some(arg) => Panel::named(arg)?,
+                None => Panel::DEFAULT,
+            };
+            return render_tablet(&out, &cfg, &fonts, lang, panel);
         }
         _ => {}
     }
@@ -205,7 +215,13 @@ fn main() -> Result<()> {
 
     // The sideload page through an install, as the installer tells it.
     let recovery = ImageKind::Boot { kernel: false, ramdisk: Ramdisk::Recovery };
-    let installing: [(&str, bool, Install); 17] = [
+    let slotted = |name: &str| FlashTarget { name: name.into(), place: FlashPlace::Slotted };
+    // A filesystem image named for vendor, which fits every logical
+    // partition of a Xiaomi 13 Ultra.
+    let logical: Vec<FlashTarget> = ["vendor", "odm", "product", "system", "system_dlkm", "system_ext", "vendor_dlkm", "mi_ext"]
+        .map(|name| FlashTarget { name: name.into(), place: FlashPlace::Logical })
+        .to_vec();
+    let installing: [(&str, bool, Install); 22] = [
         ("30-sideload-waiting", false, Install::Waiting),
         ("31-sideload-checking", false, Install::Checking { size: 7_103_043_868, stage: None }),
         (
@@ -216,7 +232,40 @@ fn main() -> Result<()> {
         (
             "32-sideload-choosing",
             false,
-            Install::Choosing(Choice { kind: recovery, size: 43_257_856, partitions: vec!["recovery"], partition: 0, pick: Pick::Current }),
+            Install::Choosing(Choice { kind: recovery, size: 43_257_856, partitions: vec![slotted("recovery")], partition: 0, pick: Pick::Current }),
+        ),
+        (
+            "204-flash-choosing-logical",
+            false,
+            Install::Choosing(Choice {
+                kind: ImageKind::Filesystem(Filesystem::Erofs),
+                size: 1_610_612_736,
+                partitions: logical,
+                partition: 0,
+                pick: Pick::Current,
+            }),
+        ),
+        (
+            "204-flash-choosing-super-dark",
+            true,
+            Install::Choosing(Choice {
+                kind: ImageKind::Super,
+                size: 9_663_676_416,
+                partitions: vec![FlashTarget { name: "super".into(), place: FlashPlace::Single }],
+                partition: 0,
+                pick: Pick::Current,
+            }),
+        ),
+        (
+            "204-flash-choosing-named",
+            false,
+            Install::Choosing(Choice { kind: ImageKind::Other, size: 314_572_800, partitions: vec![slotted("modem")], partition: 0, pick: Pick::Both }),
+        ),
+        ("204-flash-resizing-dark", true, Install::Flashing { partition: "vendor".into(), stage: Some(Stage::Resizing) }),
+        (
+            "204-flash-flashed-super",
+            false,
+            Install::Finished { outcome: Outcome::Flashed { partition: "super".into(), slots: Vec::new() }, damage: None },
         ),
         (
             "33-sideload-writing-dark",
@@ -236,14 +285,14 @@ fn main() -> Result<()> {
                 overwriting: false,
             },
         ),
-        ("35-sideload-flashing", false, Install::Flashing { partition: "boot", stage: Some(Stage::Flashing { done: 300, total: 800 }) }),
+        ("35-sideload-flashing", false, Install::Flashing { partition: "boot".into(), stage: Some(Stage::Flashing { done: 300, total: 800 }) }),
         ("36-sideload-installed", false, Install::Finished { outcome: Outcome::Installed { slot: Slot::A, wipe: false }, damage: None }),
         ("96-sideload-light-wipes", false, Install::Confirming { version: Some("OS3.0.306.0.WMACNXM".into()), wipe: true }),
         ("18-install-ready", false, Install::Confirming { version: Some("OS3.0.306.0.WMACNXM".into()), wipe: false }),
         (
             "37-sideload-flashed-recovery-dark",
             true,
-            Install::Finished { outcome: Outcome::Flashed { partition: "recovery", slots: vec![Slot::A, Slot::B] }, damage: None },
+            Install::Finished { outcome: Outcome::Flashed { partition: "recovery".into(), slots: vec![Slot::A, Slot::B] }, damage: None },
         ),
         (
             "38-sideload-refused",
@@ -316,11 +365,11 @@ fn main() -> Result<()> {
     // The pages the remaining features open, each with what it would show.
     let made = |place, made, size, parts, system: &str| {
         let held = Held { made, size, parts, device: cfg.device.codename.clone(), system: Some(system.into()), slot: Some(Slot::B) };
-        BackupEntry { place, name: fmt::stamp(made, 0), held: Ok(held) }
+        BackupEntry { place, name: fmt::stamp(made, State::default().zone()), held: Ok(held) }
     };
     let backups = vec![
-        made(Place::Storage, 1_792_348_260, 6_214_000_000, [true, true, false, true], "OS4.0.4.0.XPACNXM"),
-        made(Place::UsbDrive, 1_791_830_000, 141_000_000, [true, false, false, false], "OS4.0.3.0.XPACNXM"),
+        made(Place::Storage, 1_792_348_260, 58_214_000_000, [true; 5], "OS4.0.4.0.XPACNXM"),
+        made(Place::UsbDrive, 1_791_830_000, 141_000_000, [true, false, false, false, false], "OS4.0.3.0.XPACNXM"),
         BackupEntry {
             place: Place::Storage,
             name: "20261020-221500".into(),
@@ -398,7 +447,7 @@ fn main() -> Result<()> {
     let adding = |app: &mut App, name: &str, security: Security, field: Field, choosing: bool| {
         app.state.adding = Some(Adding { name: name.into(), security, field, choosing });
     };
-    let pages: [PageShot; 178] = [
+    let pages: [PageShot; 185] = [
         ("11-install-light-locked", Screen::Install, false, &|app| {
             app.state.data = Data::Locked { user: 0, keys: Keys::Digits, checking: false };
         }),
@@ -501,17 +550,17 @@ fn main() -> Result<()> {
         ("46-restore-light-none", Screen::Restore, false, &|_| {}),
         ("47-restore-light", Screen::Restore, false, &|app| app.set_backups(backups.clone())),
         ("48-restore-backup-light", Screen::RestoreBackup, false, &|app| {
-            app.state.restore = Some((backups[0].clone(), [true, false, false, true]));
+            app.state.restore = Some((backups[0].clone(), [true, false, true, true, true]));
         }),
         ("48-restore-backup-dark-deleting", Screen::RestoreBackup, true, &|app| {
-            app.state.restore = Some((backups[0].clone(), [true, true, false, true]));
+            app.state.restore = Some((backups[0].clone(), [true, true, false, false, true]));
             app.state.asking_delete = true;
         }),
         ("48-restore-backup-light-other-version", Screen::RestoreBackup, false, &|app| {
-            app.state.restore = Some((backups[1].clone(), [true, false, false, false]));
+            app.state.restore = Some((backups[1].clone(), [true, false, false, false, false]));
         }),
         ("48-restore-backup-light-unreadable", Screen::RestoreBackup, false, &|app| {
-            app.state.restore = Some((backups[2].clone(), [false; 4]));
+            app.state.restore = Some((backups[2].clone(), [false; 5]));
         }),
         ("100-backup-job-light-measuring", Screen::BackupJob, false, &|app| app.state.backup_job = job(false, Vec::new(), None, None)),
         ("101-backup-job-light", Screen::BackupJob, false, &|app| {
@@ -542,7 +591,8 @@ fn main() -> Result<()> {
             app.state.backup_job = job(true, plan(), at, Some(BackupEnd::Failed("write /dev/block/dm-61: Input/output error (os error 5)".into())))
         }),
         ("109-restore-job-dark-refused", Screen::BackupJob, true, &|app| {
-            app.state.backup_job = job(true, Vec::new(), None, Some(BackupEnd::Refused(BackupRefusal::DataReset)))
+            let older = BackupRefusal::OlderAndroid { was: "17".into(), now: "16".into() };
+            app.state.backup_job = job(true, Vec::new(), None, Some(BackupEnd::Refused(older)))
         }),
         ("49-advanced-light", Screen::Advanced, false, &|_| {}),
         ("50-files-light", Screen::Files, false, &|app| app.set_files("/".into(), Ok(sample_root()), LISTED)),
@@ -856,8 +906,21 @@ fn main() -> Result<()> {
             app.term_ended(TermEnd::Exited(0));
         }),
         ("55-language-light", Screen::Language, false, &|_| {}),
-        ("56-time-zone-light", Screen::TimeZone, false, &|_| {}),
-        ("56-time-zone-dark-london", Screen::TimeZone, true, &|app| app.state.time_zone = 5),
+        ("56-time-zone-light-system", Screen::TimeZone, false, &|app| app.set_system_zone("Asia/Shanghai").expect("a zone the recovery carries")),
+        ("56-time-zone-light-system-unlisted", Screen::TimeZone, false, &|app| app.set_system_zone("Asia/Kabul").expect("a zone the recovery carries")),
+        ("56-time-zone-dark-chosen", Screen::TimeZone, true, &|app| {
+            app.set_system_zone("Europe/Rome").expect("a zone the recovery carries");
+            app.state.follow_system_zone = false;
+            app.state.time_zone = listed("Europe/London").expect("London is listed");
+        }),
+        ("56-time-zone-light-no-system", Screen::TimeZone, false, &|_| {}),
+        ("56-time-zones-light-americas", Screen::TimeZones(Region::Americas), false, &|_| {}),
+        ("56-time-zones-dark-europe-africa", Screen::TimeZones(Region::EuropeAfrica), true, &|app| {
+            app.state.time_zone = listed("Europe/London").expect("London is listed");
+        }),
+        ("56-time-zones-light-russia", Screen::TimeZones(Region::Russia), false, &|_| {}),
+        ("56-time-zones-light-asia", Screen::TimeZones(Region::Asia), false, &|_| {}),
+        ("56-time-zones-light-oceania", Screen::TimeZones(Region::Oceania), false, &|_| {}),
         ("57-logs-light", Screen::Logs, false, &|_| {}),
         ("113-update-light-waiting", Screen::Update, false, &|app| app.set_update(Standing::Waiting)),
         ("114-update-dark-merging", Screen::Update, true, &|app| app.set_update(Standing::Merging(0.37))),
@@ -1499,6 +1562,7 @@ fn opened(screen: Screen, w: u32, h: u32, ppd: f32) -> App {
     let mut app = App::new(screen, w, h, ppd);
     app.state.lang = lang();
     app.state.data = Data::Open;
+    app.set_now(LISTED);
     app
 }
 
@@ -1547,6 +1611,7 @@ fn nezha(cfg: &DeviceConfig) -> DeviceInfo {
         os_version: Some("OS4.0.4.0.XPACNXM".into()),
         android: Some("17".into()),
         locale: Some("zh-CN".into()),
+        time_zone: Some("Asia/Shanghai".into()),
         security_patch: Some(PatchLevel { year: 2026, month: 10, day: 1 }),
         kernel: "6.12.69-android16-6-g43b5ab7e247d-abogki561813157-4k".into(),
         storage: Storage { total: 1_039_535_157_248, free: Some(620_652_802_048) },
@@ -1583,9 +1648,10 @@ fn tablet_preview(root: &Path, out: &Path, fonts: &Fonts) -> Result<()> {
         ram_kib: 16 * 1024 * 1024,
         panel: Some((w, h)),
         screen: cfg.display.diagonal,
-        os_version: Some("OPD2413_16.0.7.200(CN01)".into()),
+        os_version: Some("OPD2413_16.0.3.501(CN01)".into()),
         android: Some("16".into()),
         locale: None,
+        time_zone: None,
         security_patch: None,
         kernel: "6.6.89".into(),
         storage: Storage { total: 512_000_000_000, free: None },
@@ -1662,6 +1728,11 @@ fn font_path() -> Result<PathBuf> {
     Err(anyhow!("no font found; set SKYWARD_FONT to a .ttf/.ttc path"))
 }
 
+/// Write `canvas` as a PNG, and say which of the texts drawn since the last
+/// one was written did not fit its place: among the names the samples make
+/// long on purpose, a text the language writes too long. A text is cut
+/// short where it has a room to end in; where it has none, it runs past
+/// the screen's edge or into the text beside it.
 fn write_png(path: &Path, canvas: &Canvas) -> Result<()> {
     let file = File::create(path)?;
     let w = BufWriter::new(file);
@@ -1669,5 +1740,235 @@ fn write_png(path: &Path, canvas: &Canvas) -> Result<()> {
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
     enc.write_header()?.write_image_data(&canvas.data)?;
+    let shot = path.file_stem().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let watched = skyward_ui::canvas::take_watched();
+    for text in &watched.cut {
+        println!("cut short in {shot}: {text}");
+    }
+    for (text, part) in &watched.smaller {
+        println!("set at {:.0}% in {shot}: {text}", part * 100.0);
+    }
+    // Of what was drawn for this picture, only what was drawn on a canvas
+    // of its size lies where the picture shows it; a text drawn again in
+    // the same place, as a page drawn twice draws it, is one text.
+    let runs: Vec<&Drawn> = watched.drawn.iter().filter(|run| run.canvas == (canvas.w, canvas.h) && !run.text.trim().is_empty()).collect();
+    let mut said = BTreeSet::new();
+    for (k, run) in runs.iter().enumerate() {
+        if (run.left < -EDGE || run.right > canvas.w as f32 + EDGE) && said.insert(run.text.clone()) {
+            println!("past the edge in {shot}: {}", run.text);
+        }
+        for other in &runs[k + 1..] {
+            let same = run.text == other.text && run.left == other.left && run.top == other.top;
+            let across = run.left.max(other.left) + EDGE < run.right.min(other.right);
+            let down = run.top.max(other.top) + EDGE < run.bottom.min(other.bottom);
+            if !same && across && down && said.insert(format!("{}\n{}", run.text, other.text)) {
+                println!("overlap in {shot}: {} | {}", run.text, other.text);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// How far, in pixels, a text's box may reach past the screen's edge or
+/// into another's before the preview says so.
+const EDGE: f32 = 1.0;
+
+/// A tablet's screen: its size in pixels as the recovery draws on it, and
+/// its density in dots per inch.
+struct Panel {
+    w: u32,
+    h: u32,
+    density: u32,
+}
+
+impl Panel {
+    /// The screen `--tablet` draws for where it is given none: a 12.1 inch
+    /// tablet held on its side.
+    const DEFAULT: Panel = Panel { w: 2800, h: 1980, density: 360 };
+
+    /// The screen `arg` names as `2800x1980@360`.
+    fn named(arg: &str) -> Result<Panel> {
+        let whole = || anyhow!("--tablet takes a screen as 2800x1980@360, not {arg:?}");
+        let (size, density) = arg.split_once('@').ok_or_else(whole)?;
+        let (w, h) = size.split_once('x').ok_or_else(whole)?;
+        Ok(Panel { w: w.parse().map_err(|_| whole())?, h: h.parse().map_err(|_| whole())?, density: density.parse().map_err(|_| whole())? })
+    }
+}
+
+/// The pages a tablet's screen shows, composed as the recovery composes
+/// them, into `out`: side by side where the screen is wide enough for the
+/// two panes, and one page at a time where it is not.
+fn render_tablet(out: &Path, cfg: &DeviceConfig, fonts: &Fonts, lang: Lang, panel: Panel) -> Result<()> {
+    let Panel { w: tw, h: th, density } = panel;
+    let ppd = density as f32 / 160.0;
+    let corner_radius = 25.0 * ppd;
+
+    let mut info = nezha(cfg);
+    info.panel = Some((tw, th));
+
+    if !skyward_ui::theme::is_split(tw, th, ppd) {
+        let locked = Data::Locked { user: 0, keys: Keys::Pattern, checking: false };
+        for (name, screen, dark, data) in [
+            ("01-tablet-home-light", Screen::Home, false, Data::Open),
+            ("02-tablet-home-dark", Screen::Home, true, Data::Open),
+            ("03-tablet-about-light", Screen::About, false, Data::Open),
+            ("04-tablet-settings-light", Screen::Settings, false, Data::Open),
+            ("05-tablet-wipe-light", Screen::Wipe, false, Data::Open),
+            ("06-tablet-search-light", Screen::Search, false, Data::Open),
+            ("07-tablet-language-light", Screen::Language, false, Data::Open),
+            ("08-tablet-decrypt-pattern-dark", Screen::Decrypt, true, locked),
+            ("09-tablet-fastboot-dark", Screen::Fastboot, true, Data::Open),
+        ] {
+            let mut app = App::new(screen, tw, th, ppd);
+            app.state.lang = lang;
+            app.state.dark = dark;
+            if screen == Screen::Decrypt {
+                app.state.pattern = vec![0, 3, 4, 5, 8];
+            }
+            app.state.data = data;
+            app.set_screen_corners(corner_radius);
+            let mut canvas = Canvas::new(tw, th);
+            for now in [0, 2000] {
+                let _ = app.tick(now);
+                app.compose(&mut canvas, fonts, &info, "19:50", now);
+            }
+            let path = out.join(format!("{name}.png"));
+            write_png(&path, &canvas)?;
+            println!("wrote {}", path.display());
+        }
+        return Ok(());
+    }
+    let sidebar_w = skyward_ui::theme::sidebar_width(tw, ppd);
+
+    let settle = |app: &mut App, canvas: &mut Canvas, now: &mut u64| {
+        let _ = app.tick(*now);
+        app.compose(canvas, fonts, &info, "19:50", *now);
+        *now += 2000;
+        let _ = app.tick(*now);
+        app.compose(canvas, fonts, &info, "19:50", *now);
+    };
+
+    let open_sidebar = |app: &mut App, target: Screen, dark: bool, now: &mut u64| -> Result<Canvas> {
+        let mut canvas = Canvas::new(tw, th);
+        let side_t = if dark { Theme::dark(sidebar_w, th, ppd) } else { Theme::light(sidebar_w, th, ppd) };
+        let cx = Ctx { t: &side_t, f: fonts, info: &info, state: &app.state, term: None, band: None };
+        let side_frame = pages::render(Screen::Home, &cx);
+        let hit = side_frame
+            .hits
+            .iter()
+            .find(|h| h.action == Action::Open(target))
+            .ok_or_else(|| anyhow!("missing sidebar hit for {target:?}"))?;
+        let (hx, mut hy) = hit.rect.centre();
+        let max_scroll = (side_frame.height(&side_t) - th as f32).max(0.0);
+        if hy > th as f32 - 120.0 && max_scroll > 0.0 {
+            let drag = (hy - th as f32 * 0.55).clamp(240.0f32.min(max_scroll), max_scroll);
+            let y0 = th as f32 * 0.75;
+            app.touch(Touch::Down(hx, y0), fonts, *now);
+            app.touch(Touch::Move(hx, y0 - drag), fonts, *now + 60);
+            *now += 500;
+            app.touch(Touch::Up, fonts, *now);
+            hy -= drag;
+            settle(app, &mut canvas, now);
+        } else {
+            app.compose(&mut canvas, fonts, &info, "19:50", *now);
+        }
+        app.touch(Touch::Down(hx, hy), fonts, *now);
+        *now += 20;
+        app.touch(Touch::Up, fonts, *now);
+        settle(app, &mut canvas, now);
+        if app.screen() != target {
+            return Err(anyhow!("expected sidebar tap to open {target:?}, got {:?}", app.screen()));
+        }
+        Ok(canvas)
+    };
+
+    let make_tablet_app = |dark: bool| -> App {
+        let mut app = App::new(Screen::Home, tw, th, ppd);
+        app.state.lang = lang;
+        app.state.dark = dark;
+        app.state.data = Data::Open;
+        app.set_screen_corners(corner_radius);
+        app
+    };
+
+    // 1 & 2: Default split view (Home + About), light & dark.
+    for (name, dark) in [("01-tablet-home-about-light", false), ("02-tablet-home-about-dark", true)] {
+        let mut app = make_tablet_app(dark);
+        let mut canvas = Canvas::new(tw, th);
+        let mut now = 0;
+        settle(&mut app, &mut canvas, &mut now);
+        let path = out.join(format!("{name}.png"));
+        write_png(&path, &canvas)?;
+        println!("wrote {}", path.display());
+    }
+
+    // 3..6: Sidebar-selected detail pages (Settings light/dark, Wipe, Search).
+    for (name, target, dark) in [
+        ("03-tablet-settings-light", Screen::Settings, false),
+        ("04-tablet-settings-dark", Screen::Settings, true),
+        ("05-tablet-wipe-light", Screen::Wipe, false),
+        ("06-tablet-search-light", Screen::Search, false),
+    ] {
+        let mut app = make_tablet_app(dark);
+        let mut now = 0;
+        let mut canvas = Canvas::new(tw, th);
+        app.compose(&mut canvas, fonts, &info, "19:50", now);
+        let canvas = open_sidebar(&mut app, target, dark, &mut now)?;
+        let path = out.join(format!("{name}.png"));
+        write_png(&path, &canvas)?;
+        println!("wrote {}", path.display());
+    }
+
+    // 7: Nested sub-page inside detail pane (Settings -> Language, showing `<` back button).
+    {
+        let mut app = make_tablet_app(false);
+        let mut now = 0;
+        let mut canvas = Canvas::new(tw, th);
+        app.compose(&mut canvas, fonts, &info, "19:50", now);
+        let _ = open_sidebar(&mut app, Screen::Settings, false, &mut now)?;
+        let (dx, dy) = app
+            .frame(fonts, &info)
+            .hits
+            .iter()
+            .find(|h| h.action == Action::Open(Screen::Language))
+            .ok_or_else(|| anyhow!("missing Language row in Settings"))?
+            .rect
+            .centre();
+        app.touch(Touch::Down(sidebar_w as f32 + dx, dy), fonts, now);
+        now += 20;
+        app.touch(Touch::Up, fonts, now);
+        settle(&mut app, &mut canvas, &mut now);
+        if app.screen() != Screen::Language {
+            return Err(anyhow!("expected detail tap to open Language, got {:?}", app.screen()));
+        }
+        let path = out.join("07-tablet-subpage-language-light.png");
+        write_png(&path, &canvas)?;
+        println!("wrote {}", path.display());
+    }
+
+    // 8 & 9: Fullscreen tablet-adapted standalone flows (Decrypt Pattern & Fastboot), dark.
+    for (name, screen, data, pattern) in [
+        (
+            "08-tablet-decrypt-pattern-dark",
+            Screen::Decrypt,
+            Data::Locked { user: 0, keys: Keys::Pattern, checking: false },
+            &[0, 3, 4, 5, 8][..],
+        ),
+        ("09-tablet-fastboot-dark", Screen::Fastboot, Data::Open, &[][..]),
+    ] {
+        let mut app = App::new(screen, tw, th, ppd);
+        app.state.lang = lang;
+        app.state.dark = true;
+        app.state.data = data;
+        app.state.pattern = pattern.to_vec();
+        app.set_screen_corners(corner_radius);
+        let mut canvas = Canvas::new(tw, th);
+        let mut now = 0;
+        settle(&mut app, &mut canvas, &mut now);
+        let path = out.join(format!("{name}.png"));
+        write_png(&path, &canvas)?;
+        println!("wrote {}", path.display());
+    }
+
     Ok(())
 }

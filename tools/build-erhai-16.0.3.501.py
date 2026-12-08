@@ -17,7 +17,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ROOT / "tools/erhai-16.0.3.501-sources.json"
 TARGET = "aarch64-linux-android"
-DISPLAY_VERSION = "0.3.1_Hinser"
+DISPLAY_VERSION = "0.5.2_Hinser"
 IMAGE = f"skyward-v{DISPLAY_VERSION}-OP615EL1-OPD2413_16.0.3.501-CN01.img"
 
 
@@ -76,7 +76,7 @@ def build(stock, ndk, output, log):
         "CFLAGS_aarch64_linux_android": "--target=aarch64-linux-android35",
         "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER": str(clang),
         "CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS": flags,
-        "SKYWARD_BUILD_VERSION": "0.3.1-erhai.3",
+        "SKYWARD_BUILD_VERSION": "0.5.2-erhai.1",
         "SKYWARD_DISPLAY_VERSION": DISPLAY_VERSION,
     })
     target = ROOT / "target"

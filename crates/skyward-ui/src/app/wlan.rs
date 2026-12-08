@@ -59,10 +59,8 @@ pub(super) const SSID_MAX: usize = 32;
 /// What turns down a password the protection `security` cannot take.
 pub(super) fn refused(l: Lang, security: Security, password: &str) -> Option<&'static str> {
     match security {
-        Security::Psk | Security::PskSae if !(8..=63).contains(&password.len()) => {
-            Some(l.pick(["请输入 8 到 63 位密码", "請輸入 8 到 63 個字元的密碼", "Enter a password of 8 to 63 characters"]))
-        }
-        _ if password.is_empty() => Some(l.pick(["请输入密码", "請輸入密碼", "Enter a password"])),
+        Security::Psk | Security::PskSae if !(8..=63).contains(&password.len()) => Some(l.pick(texts::toast::PASSWORD_LENGTH)),
+        _ if password.is_empty() => Some(l.pick(texts::toast::ENTER_PASSWORD)),
         _ => None,
     }
 }
@@ -96,9 +94,9 @@ impl App {
     pub fn wlan_forgotten(&mut self, forgot: Result<String, String>, now: u64) {
         let l = self.state.lang;
         let said = match forgot {
-            Ok(name) if !name.is_empty() => tr!(l, "已忘记「{name}」", "已忘記「{name}」", "“{name}” is forgotten"),
-            Ok(_) => l.pick(["已清除保存的网络", "已清除儲存的網路", "The networks kept are cleared"]).to_string(),
-            Err(why) => format!("{}: {why}", l.pick(["未能忘记该网络", "未能忘記該網路", "The network was not forgotten"])),
+            Ok(name) if !name.is_empty() => l.among(format!("已忘记「{name}」"), format!("已忘記「{name}」"), format!("“{name}” is forgotten")),
+            Ok(_) => l.among("已清除保存的网络", "已清除儲存的網路", "The networks kept are cleared").to_string(),
+            Err(why) => format!("{}: {why}", l.among("未能忘记该网络", "未能忘記該網路", "The network was not forgotten")),
         };
         self.state.forget_pending = None;
         self.state.asking_delete = false;

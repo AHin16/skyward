@@ -1,4 +1,4 @@
-# OnePlus Pad 2 Pro, ColorOS OPD2413_16.0.7.200(CN01).
+# OnePlus Pad 2 Pro, ColorOS OPD2413_16.0.3.501(CN01).
 # OP615EL1 is the installed system / OTA device identifier; erhai is the
 # hardware's community codename. Values below were read from the tablet.
 [device]
@@ -57,7 +57,7 @@ modules = ["rfkill", "cnss2", "qca_cld3_peach_v2"]
 writes = [{ path = "/sys/kernel/cnss/fs_ready", value = "1" }]
 # The exact requested name was read from qca_cld3_peach_v2.ko. Stock
 # persist holds this configuration; no network credentials are copied.
-firmware = [{ name = "wlan/WCNSS_qcom_cfg.ini", path = "/mnt/vendor/persist/wlan/WCNSS_qcom_cfg.ini" }]
+firmware = [{ name = "wlan/WCNSS_qcom_cfg.ini", path = "/mnt/vendor/persist/wlan/WCNSS_qcom_cfg.ini", optional = true }]
 interface = "wlan0"
 supplicant = "/vendor/bin/hw/wpa_supplicant"
 libraries = ["/system/lib64", "/vendor/lib64", "/odm/lib64"]
