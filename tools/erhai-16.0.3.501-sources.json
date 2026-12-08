@@ -1,0 +1,16 @@
+{
+  "integrated": {
+    "repository": "https://github.com/Goldzxcbug/skyward",
+    "commit": "ff1b0e8ebc08a79573067c0e3b5cedbb4e9803b3"
+  },
+  "stock_recovery": {
+    "file": "recovery.img",
+    "sha256": "ec2e852e676f5337dba14a9377a6c7f5f0916764853578d066c57ff804c057ea"
+  },
+  "device": {
+    "model": "OnePlus Pad 2 Pro",
+    "codename": "erhai",
+    "ota_device": "OP615EL1",
+    "system": "OPD2413_16.0.3.501(CN01)"
+  }
+}

@@ -6,8 +6,9 @@
 
 Skyward 是使用 Rust 编写的 recovery，从零开始编写。
 
-**Gold_bug** 是仅发布源码的 [Skyward](https://github.com/kirklin/skyward)
-分支，增加了一加平板 2 Pro（`erhai`，OP615EL1）适配和横屏双栏界面。
+**Hinser** 基于 [Skyward](https://github.com/kirklin/skyward) 的
+[Gold_bug 移植](https://github.com/Goldzxcbug/skyward)，适配一加平板 2 Pro
+（`erhai`，OP615EL1）的 ColorOS `OPD2413_16.0.3.501(CN01)`。
 [在本地构建一加平板镜像](#一加平板-2-pro)。
 
 <p align="center">
@@ -155,19 +156,22 @@ Skyward 可以在手机自身分区中的系统旁边安装第二系统，主系
 
 ### 一加平板 2 Pro
 
-使用 ColorOS `OPD2413_16.0.7.200(CN01)` 的原厂 Recovery 镜像。将它保存为仓库
-根目录下的 `recovery.img`，也可以通过 `SKYWARD_STOCK_IMAGE` 指定路径。脚本按
-[移植源码记录](tools/erhai-sources.json)中的 SHA-256 校验输入镜像。
+使用 ColorOS `OPD2413_16.0.3.501(CN01)` 的原厂 `recovery.img`。构建脚本按
+[固件来源记录](tools/erhai-16.0.3.501-sources.json)中的 SHA256 校验输入。
+构建直接使用电脑上的原厂文件，无需升级设备固件。
 
-在 Linux 上使用 `rust-toolchain.toml` 指定的 Rust 工具链、Android NDK r29、
-Python 3、`lz4` 和 `xz`，并将 `ANDROID_NDK_ROOT` 指向 NDK 安装目录。
+构建需要 Python 3.11 或以上、Git、`rust-toolchain.toml` 指定的 Rust 工具链
+及 Android 编译目标、Android NDK r29 和 `lz4` 命令。Windows 用户请在已配置
+Windows SDK 的 x64 MSVC 开发者终端中运行。
 
 ```sh
-bash tools/build-erhai.sh
+python tools/build-erhai-16.0.3.501.py --stock "/path/to/recovery.img" --ndk "/path/to/android-ndk-r29"
 ```
 
-脚本会构建并校验 `out/erhai/skyward-v0.3.1-Gold_bug-OP615EL1.img`。
-原厂镜像和构建产物保存在本地。
+「关于 Recovery」显示 `0.3.1_Hinser`。脚本将通过静态校验的镜像
+`skyward-v0.3.1_Hinser-OP615EL1-OPD2413_16.0.3.501-CN01.img`、
+`SHA256SUMS` 和 `build.log` 写入 `out/erhai-16.0.3.501/`。
+Bootloader 接受情况、数据解密和双系统启动仍需真机验证。
 
 ### 其他机型
 

@@ -1,6 +1,10 @@
+#[cfg(unix)]
 use std::ffi::CString;
+#[cfg(unix)]
 use std::io;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::path::Path;
 
 /// Filesystems Android puts on logical and metadata partitions, in the order
@@ -63,6 +67,7 @@ pub struct Space {
 }
 
 /// The room in the filesystem that holds `path`.
+#[cfg(unix)]
 pub fn space(path: &Path) -> io::Result<Space> {
     let s = statvfs(path)?;
     // The counts are 32 bits on some hosts and 64 on the phone.
@@ -72,6 +77,7 @@ pub fn space(path: &Path) -> io::Result<Space> {
 }
 
 /// What the kernel says of the filesystem that holds `path`.
+#[cfg(unix)]
 fn statvfs(path: &Path) -> io::Result<libc::statvfs> {
     let c = CString::new(path.as_os_str().as_bytes()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -517,6 +523,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_filesystems_room_is_all_of_it_what_is_free_and_what_is_left_for_others() {
         let room = space(&std::env::temp_dir()).unwrap();
         assert!(room.total > 0);

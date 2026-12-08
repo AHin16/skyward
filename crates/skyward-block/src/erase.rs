@@ -1,12 +1,17 @@
 //! Erasing a partition, and making afresh the filesystem a phone's table
 //! names for one, the way a phone's own recovery formats it.
 
+#[cfg(unix)]
 use crate::tools;
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{bail, Result};
+#[cfg(any(unix, test))]
+use anyhow::{ensure, Context};
 use std::path::Path;
 
 /// The programs a recovery ramdisk carries for making the two filesystems.
+#[cfg(any(unix, test))]
 const MAKE_F2FS: &str = "make_f2fs";
+#[cfg(any(unix, test))]
 const MAKE_EXT4: &str = "mke2fs";
 
 /// How much of a partition's start is written over with zeros once it is
@@ -52,6 +57,7 @@ pub fn discard(device: &Path) -> Result<()> {
 
 /// The size of ext4's blocks and of f2fs's where make_f2fs is told no
 /// other, and the unit both programs count a length in.
+#[cfg(any(unix, test))]
 const BLOCK: u64 = 4096;
 
 /// Make the filesystem `filesystem` on `device`, as a phone's own recovery
@@ -59,6 +65,7 @@ const BLOCK: u64 = 4096;
 /// mount it, and `casefold` has names in it looked up without regard to
 /// case, as Android has a data partition made whose shared storage works
 /// so.
+#[cfg(unix)]
 pub fn make(device: &Path, filesystem: &str, extras: &[String], casefold: bool) -> Result<()> {
     let (program, mut args) = command(device, filesystem, extras, casefold, page_size())?;
     args.push(tools::path(device)?);
@@ -80,6 +87,7 @@ pub fn make(device: &Path, filesystem: &str, extras: &[String], casefold: bool) 
 /// wide enough for project quota, checksums over its metadata where the
 /// table asks for them, and laid along the storage's own blocks where the
 /// table gives their sizes.
+#[cfg(any(unix, test))]
 fn command(device: &Path, filesystem: &str, extras: &[String], casefold: bool, page: u64) -> Result<(&'static str, Vec<String>)> {
     let has = |flag: &str| extras.iter().any(|e| e == flag);
     let mut args = Vec::new();
@@ -119,6 +127,7 @@ fn command(device: &Path, filesystem: &str, extras: &[String], casefold: bool, p
 /// that much of the partition's end is kept back. None where the table
 /// gives none, and the filesystem takes the whole partition; `size` gives
 /// the partition's own.
+#[cfg(any(unix, test))]
 fn length(extras: &[String], size: impl FnOnce() -> Result<u64>) -> Result<Option<u64>> {
     let Some(given) = extras.iter().find_map(|e| e.strip_prefix("length=")) else { return Ok(None) };
     let given: i64 = given.parse().with_context(|| format!("the table's length={given} is no number of bytes"))?;
@@ -135,6 +144,7 @@ fn length(extras: &[String], size: impl FnOnce() -> Result<u64>) -> Result<Optio
 /// each a power of two of at least 4 KiB: a stride of the first or of
 /// 8 KiB, whichever is larger, and a stripe as wide as the second, both
 /// counted in the filesystem's blocks.
+#[cfg(any(unix, test))]
 fn layout(extras: &[String]) -> Result<Option<String>> {
     let size = |name: &str| -> Result<Option<u64>> {
         let prefix = format!("{name}=");
@@ -150,6 +160,7 @@ fn layout(extras: &[String]) -> Result<Option<String>> {
 }
 
 /// The size of the kernel's memory pages.
+#[cfg(unix)]
 fn page_size() -> u64 {
     unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 }
 }
