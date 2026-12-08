@@ -1,4 +1,4 @@
-use ab_glyph::{Font, FontRef, GlyphId, PxScale, ScaleFont, VariableFont};
+use ab_glyph::{Font, FontRef, GlyphId, OutlineCurve, OutlinedGlyph, PxScale, ScaleFont, VariableFont};
 use anyhow::{anyhow, Result};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -74,7 +74,25 @@ impl Face {
             return ink.clone();
         }
         let at = ab_glyph::point(qx as f32 / SUBPIXELS, qy as f32 / SUBPIXELS);
-        let ink = self.font.outline_glyph(id.with_scale_and_position(scale, at)).map(|og| {
+        let ink = self.font.outline(id).map(|mut outline| {
+            // The font reports integer bounds, but a variable outline can
+            // reach fractionally past them. Clipping an edge at the left of
+            // the rasterizer can leave coverage spilling into later rows.
+            for curve in &outline.curves {
+                let include = |p: &ab_glyph::Point| {
+                    outline.bounds.min.x = outline.bounds.min.x.min(p.x);
+                    outline.bounds.max.x = outline.bounds.max.x.max(p.x);
+                    outline.bounds.min.y = outline.bounds.min.y.max(p.y);
+                    outline.bounds.max.y = outline.bounds.max.y.min(p.y);
+                };
+                match curve {
+                    OutlineCurve::Line(a, b) => [a, b].into_iter().for_each(include),
+                    OutlineCurve::Quad(a, b, c) => [a, b, c].into_iter().for_each(include),
+                    OutlineCurve::Cubic(a, b, c, d) => [a, b, c, d].into_iter().for_each(include),
+                }
+            }
+            let factor = self.font.as_scaled(scale).scale_factor();
+            let og = OutlinedGlyph::new(id.with_scale_and_position(scale, at), outline, factor);
             let b = og.px_bounds();
             let (w, h) = (b.width() as u32, b.height() as u32);
             let mut cov = vec![0u8; (w * h) as usize];
@@ -319,6 +337,22 @@ pub(crate) fn bundled() -> Fonts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_about_wordmarks_y_leaves_pixels_outside_its_outline_clear() {
+        let fonts = bundled();
+        let face = &fonts.display;
+        let scale = face.scale(37.8 * 420.0 / 160.0);
+        let (id, _) = face.glyph('y', scale);
+        for qx in 0..4 {
+            for qy in 0..4 {
+                let ink = face.ink_of(id, scale, qx, qy).unwrap();
+                let (x, y) = ((2 - ink.x) as usize, (20 - ink.y) as usize);
+                assert_eq!(ink.cov[y * ink.w as usize + x], 0, "outside 'y' at phase ({qx}, {qy})");
+                assert!(ink.cov.contains(&255), "'y' still has solid ink");
+            }
+        }
+    }
 
     #[test]
     fn compressed_fonts_roundtrip_and_corruption_is_reported() {
