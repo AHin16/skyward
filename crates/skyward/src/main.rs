@@ -541,7 +541,7 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     let nodes = skyward_sys::ueventd::apply()?;
     skyward_sys::kmsg(&format!("{nodes} device nodes given the owner their phone describes"))?;
     let props = skyward_info::installed_props(slot)?;
-    adopt_installed_version(&props)?;
+    adopt_installed_version(slot)?;
     // Without logd the phone's own programs still run, and only what they
     // log is lost, so why it did not start goes to the kernel log.
     if let Some(logd) = &cfg.logd
@@ -797,18 +797,14 @@ fn mount_firmware(partition: &str) -> Result<()> {
 /// values; the secure world then sees keys the installed system made as
 /// made under a build it does not know, and refuses them. The recovery's
 /// property files leave these out so that they can be set here instead.
-#[cfg(target_os = "android")]
-const BUILD_VERSION: [&str; 3] = ["ro.build.version.release", "ro.build.version.security_patch", "ro.vendor.build.security_patch"];
-
-/// Set each of [`BUILD_VERSION`] to the installed system's value. An earlier
+/// Set these properties to the installed build's values. An earlier
 /// run of the recovery service may have set it already, and init sets such
 /// a property only once.
 #[cfg(target_os = "android")]
-fn adopt_installed_version(props: &std::collections::HashMap<String, String>) -> Result<()> {
-    for name in BUILD_VERSION {
-        let value = props.get(name).with_context(|| format!("the installed system says no {name}"))?;
-        if skyward_sys::prop(name).as_ref() != Some(value) {
-            skyward_sys::set_prop(name, value)?;
+fn adopt_installed_version(slot: skyward_vab::Slot) -> Result<()> {
+    for (name, value) in skyward_info::installed_keymint_version(slot)? {
+        if skyward_sys::prop(name).as_ref() != Some(&value) {
+            skyward_sys::set_prop(name, &value)?;
         }
         skyward_sys::kmsg(&format!("{name} is the installed system's {value}"))?;
     }

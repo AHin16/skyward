@@ -302,6 +302,55 @@ const PROP_ORDER: [&str; 18] = [
 /// What init names the properties the bootloader passes.
 const BOOT_PROPS: &str = "ro.boot.";
 
+fn read_partition_props(base: &str, mount_point: &Path, props: &mut HashMap<String, String>) -> Result<()> {
+    let files: &[&str] = match base {
+        "system" => &["system/build.prop"],
+        "vendor" => &["default.prop", "build.prop"],
+        other if other.starts_with("my_") => &["build.prop"],
+        _ => &["etc/build.prop"],
+    };
+    for file in files {
+        let path = mount_point.join(file);
+        match fs::metadata(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
+            Ok(_) => {}
+        }
+        rsproperties::load_properties_from_file(&path, None, "u:r:init:s0", props)
+            .with_context(|| format!("read {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Read the system and vendor versions used by KeyMint from the partitions
+/// they describe. A stock my_manifest can still carry an older system patch
+/// level after the system partition has been replaced.
+pub fn installed_keymint_version(slot: Slot) -> Result<[(&'static str, String); 3]> {
+    keymint_version(&skyward_vab::mounted_partitions(slot)?, slot)
+}
+
+fn keymint_version(parts: &[skyward_vab::Mounted], slot: Slot) -> Result<[(&'static str, String); 3]> {
+    let boot_props: HashMap<_, _> = skyward_sys::props(BOOT_PROPS).into_iter().collect();
+    let partition_props = |base: &str| -> Result<HashMap<String, String>> {
+        let name = format!("{base}{}", slot.suffix());
+        let part = parts.iter().find(|part| part.partition == name).with_context(|| format!("{name} is not mounted"))?;
+        let mut props = boot_props.clone();
+        read_partition_props(base, &part.mount_point, &mut props)?;
+        Ok(props)
+    };
+    let system = partition_props("system")?;
+    let vendor = partition_props("vendor")?;
+    fn required(props: &HashMap<String, String>, name: &'static str) -> Result<(&'static str, String)> {
+        let value = props.get(name).with_context(|| format!("the installed build says no {name}"))?;
+        Ok((name, value.clone()))
+    }
+    Ok([
+        required(&system, "ro.build.version.release")?,
+        required(&system, "ro.build.version.security_patch")?,
+        required(&vendor, "ro.vendor.build.security_patch")?,
+    ])
+}
+
 /// The installed system's build properties from its mounted partitions, in
 /// init's order. Partitions init does not list, such as Xiaomi's mi_ext,
 /// come after the ones it does. Init has the properties the bootloader
@@ -315,24 +364,8 @@ pub fn installed_props(slot: Slot) -> Result<HashMap<String, String>> {
     let mut parts = skyward_vab::mounted_partitions(slot)?;
     parts.sort_by_key(|m| PROP_ORDER.iter().position(|b| *b == base(m)).unwrap_or(PROP_ORDER.len()));
     let mut props: HashMap<String, String> = skyward_sys::props(BOOT_PROPS).into_iter().collect();
-    for m in &parts {
-        let files: &[&str] = match base(m).as_str() {
-            "system" => &["system/build.prop"],
-            "vendor" => &["default.prop", "build.prop"],
-            // OnePlus's own partitions keep theirs at the top.
-            other if other.starts_with("my_") => &["build.prop"],
-            _ => &["etc/build.prop"],
-        };
-        for f in files {
-            let path = m.mount_point.join(f);
-            match fs::metadata(&path) {
-                Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
-                Ok(_) => {}
-            }
-            rsproperties::load_properties_from_file(&path, None, "u:r:init:s0", &mut props)
-                .with_context(|| format!("read {}", path.display()))?;
-        }
+    for part in &parts {
+        read_partition_props(&base(part), &part.mount_point, &mut props)?;
     }
     Ok(props)
 }
@@ -509,6 +542,33 @@ fn said_online(read: std::io::Result<String>) -> std::io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keymint_uses_the_system_patch_level_when_my_manifest_has_an_older_value() {
+        let root = tempfile::tempdir().unwrap();
+        let partition = |name: &str, file: &str, text: &str| {
+            let mount_point = root.path().join(name);
+            let path = mount_point.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+            skyward_vab::Mounted {
+                partition: format!("{name}_a"),
+                device: Default::default(),
+                mount_point,
+                filesystem: "erofs".into(),
+            }
+        };
+        let parts = [
+            partition("system", "system/build.prop", "ro.build.version.release=17\nro.build.version.security_patch=2026-10-01\n"),
+            partition("vendor", "build.prop", "ro.vendor.build.security_patch=2026-01-01\n"),
+            partition("my_manifest", "build.prop", "ro.build.version.security_patch=2026-01-01\n"),
+        ];
+        assert_eq!(keymint_version(&parts, Slot::A).unwrap(), [
+            ("ro.build.version.release", "17".into()),
+            ("ro.build.version.security_patch", "2026-10-01".into()),
+            ("ro.vendor.build.security_patch", "2026-01-01".into()),
+        ]);
+    }
 
     #[test]
     fn cpulist_ranges_and_singles() {
