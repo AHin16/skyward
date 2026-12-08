@@ -175,7 +175,8 @@ python tools/build-erhai-16.0.3.501.py --stock "/path/to/recovery.img" --ndk "/p
 「关于 Recovery」显示 `0.5.2_Hinser`。脚本将通过静态校验的镜像
 `skyward-v0.5.2_Hinser-OP615EL1-OPD2413_16.0.3.501-CN01.img`、
 `SHA256SUMS` 和 `build.log` 写入 `out/erhai-16.0.3.501/`。
-Bootloader 接受情况、数据解密和双系统启动仍需真机验证。
+镜像已通过静态校验，并在运行此版本 ColorOS 的一加平板 2 Pro 上确认可进入
+Recovery。数据解密和双系统切换仍需真机验证。
 
 此版本基于 Skyward `v0.5.2`，包含新版横屏双栏、亮度滑块修复、Wi-Fi 冷启动重试、
 OTA 进度修复，以及时区和多语言更新。Erhai 仍使用底包内的原厂驱动和 HAL。

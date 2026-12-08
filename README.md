@@ -237,8 +237,9 @@ python tools/build-erhai-16.0.3.501.py --stock "/path/to/recovery.img" --ndk "/p
 About Recovery shows `0.5.2_Hinser`. The script writes the verified image
 `skyward-v0.5.2_Hinser-OP615EL1-OPD2413_16.0.3.501-CN01.img`,
 `SHA256SUMS`, and `build.log` to `out/erhai-16.0.3.501/`.
-The image has passed static validation. Bootloader acceptance, data decryption,
-and dual boot on the tablet still need hardware verification.
+The image passed static validation and booted into Recovery on a OnePlus Pad 2 Pro
+running this ColorOS build. Data decryption and dual-boot switching still need
+hardware verification.
 
 This build includes the Skyward `v0.5.2` landscape layout, brightness slider fix,
 Wi-Fi cold-start retry, OTA progress, time zones, and translations. Erhai uses
