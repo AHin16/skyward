@@ -6,7 +6,7 @@
 
 Skyward 是使用 Rust 编写的 recovery，从零开始编写。
 
-基于 [Skyward](https://github.com/kirklin/skyward) 与[Gold_bug](https://github.com/Goldzxcbug/skyward)修改适配，适配一加平板 2 Pro（`erhai`，OP615EL1），以 ColorOS `OPD2413_16.0.3.501(CN01)` 原厂 Recovery 为底图。
+基于 [Skyward](https://github.com/kirklin/skyward) 与 [Gold_bug](https://github.com/Goldzxcbug/skyward) 修改适配，适配一加平板 2 Pro（`erhai`，OP615EL1），以 ColorOS `OPD2413_16.0.3.501(CN01)` 原厂 Recovery 为底图。
 [在本地构建一加平板镜像](#一加平板-2-pro)。
 
 <p align="center">
