@@ -1,6 +1,5 @@
 //! The functions the USB port offers, which init sets up as
-//! `sys.usb.config` asks: adb while the recovery waits, with files over MTP
-//! beside it while file transfer is on.
+//! `sys.usb.config` asks. ADB and MTP can each be enabled at rest.
 
 use crate::{prop, set_prop};
 use anyhow::{bail, Context, Result};
@@ -10,6 +9,7 @@ use std::time::{Duration, Instant};
 
 pub mod fastboot;
 
+static ADB: AtomicBool = AtomicBool::new(true);
 static MTP: AtomicBool = AtomicBool::new(false);
 
 /// What init reads to set the port up, and what it writes once it has: a
@@ -53,14 +53,29 @@ impl Props for System {
 
 /// What the port offers while nothing else has it.
 pub fn resting() -> &'static str {
-    if MTP.load(Ordering::Relaxed) {
-        "mtp,adb"
-    } else {
-        "adb"
+    rest(ADB.load(Ordering::Relaxed), MTP.load(Ordering::Relaxed))
+}
+
+fn rest(adb: bool, mtp: bool) -> &'static str {
+    match (adb, mtp) {
+        (true, true) => "mtp,adb",
+        (true, false) => "adb",
+        (false, true) => "mtp",
+        (false, false) => "none",
     }
 }
 
-/// Whether MTP goes beside adb while the port rests: from when its function
+/// Whether a USB configuration contains the MTP function.
+pub fn offers_mtp(config: &str) -> bool {
+    config.split(',').any(|function| function == "mtp")
+}
+
+/// Set whether the port offers adb while it rests.
+pub fn set_adb(on: bool) {
+    ADB.store(on, Ordering::Relaxed);
+}
+
+/// Whether MTP is offered while the port rests: from when its function
 /// has its descriptors until it goes.
 pub fn set_mtp(on: bool) {
     MTP.store(on, Ordering::Relaxed);
@@ -82,6 +97,9 @@ pub fn switch(config: &str, timeout: Duration) -> Result<()> {
 
 fn switch_over(props: &dyn Props, config: &str, timeout: Duration) -> Result<()> {
     set_over(props, "none", timeout)?;
+    if config == "none" {
+        return Ok(());
+    }
     set_over(props, config, timeout)
 }
 
@@ -106,7 +124,7 @@ fn set_over(props: &dyn Props, config: &str, timeout: Duration) -> Result<()> {
     // keeps every later request off the port. Only the file transfer rules
     // are gated on it, so only there is a refusal the request's own failure.
     if let Err(e) = props.set(DISABLE, "0")
-        && config.contains("mtp")
+        && offers_mtp(config)
     {
         return Err(e).with_context(|| format!("init refused {DISABLE}=0, which the rules for {config} are gated on"));
     }
@@ -264,11 +282,17 @@ mod tests {
                     props.insert("sys.usb.ffs.ready".to_string(), "1".to_string());
                     props.insert(STATE.to_string(), "fastboot".to_string());
                 }
-                "mtp,adb" => {
+                "mtp" | "mtp,adb" => {
                     if props.get(DISABLE).map(String::as_str) != Some("0") {
                         return;
                     }
-                    props.insert(STATE.to_string(), "mtp,adb".to_string());
+                    if config == "mtp,adb" {
+                        props.insert("init.svc.adbd".to_string(), "running".to_string());
+                    }
+                    props.insert(STATE.to_string(), config.to_string());
+                }
+                "sideload" if props.get("sys.usb.ffs.ready").map(String::as_str) == Some("1") => {
+                    props.insert(STATE.to_string(), "sideload".to_string());
                 }
                 _ => {}
             }
@@ -318,6 +342,38 @@ mod tests {
             self.props.borrow_mut().insert(name.to_string(), value.to_string());
             Ok(())
         }
+    }
+
+    #[test]
+    fn the_port_at_rest_follows_both_switches() {
+        assert_eq!([rest(true, true), rest(true, false), rest(false, true), rest(false, false)], ["mtp,adb", "adb", "mtp", "none"]);
+        assert!(offers_mtp("mtp,adb") && offers_mtp("mtp"));
+        assert!(!offers_mtp("adb") && !offers_mtp("fastboot") && !offers_mtp("sideload") && !offers_mtp("none"));
+    }
+
+    #[test]
+    fn turning_adb_off_reaps_it_and_transfers_files_over_mtp_alone() {
+        let init = Init::in_adb();
+        switch_over(&init, rest(false, true), T).unwrap();
+        assert_eq!(init.said(STATE).as_deref(), Some("mtp"));
+        assert_eq!(init.said("init.svc.adbd").as_deref(), Some("stopped"));
+        assert!(!init.asked(CONFIG, "adb") && !init.asked(CONFIG, "mtp,adb"));
+        switch_over(&init, rest(true, true), T).unwrap();
+        assert_eq!(init.said(STATE).as_deref(), Some("mtp,adb"));
+    }
+
+    #[test]
+    fn fastboot_and_sideload_can_return_to_a_port_with_adb_off() {
+        let init = Init::in_fastboot();
+        switch_over(&init, rest(false, false), T).unwrap();
+        assert_eq!(init.said(fastboot::SERVICE_PROP).as_deref(), Some("stopped"));
+        // The sideload worker opens FunctionFS after releasing fastboot.
+        init.set("sys.usb.ffs.ready", "1").unwrap();
+        set_over(&init, "sideload", T).unwrap();
+        assert_eq!(init.said(STATE).as_deref(), Some("sideload"));
+        switch_over(&init, rest(false, true), T).unwrap();
+        assert_eq!(init.said(STATE).as_deref(), Some("mtp"));
+        assert!(!init.asked(CONFIG, "adb") && !init.asked(CONFIG, "mtp,adb"));
     }
 
     #[test]

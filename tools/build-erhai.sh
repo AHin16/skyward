@@ -7,8 +7,8 @@ if [[ -f .build-tools/env.sh ]]; then
 fi
 : "${ANDROID_NDK_ROOT:?Set ANDROID_NDK_ROOT or run tools/bootstrap-android-rust.sh}"
 # The displayed label can contain an underscore. Update checks compare SemVer.
-export SKYWARD_DISPLAY_VERSION="${SKYWARD_DISPLAY_VERSION:-${SKYWARD_BUILD_VERSION:-0.3.1-Gold_bug}}"
-export SKYWARD_BUILD_VERSION="${SKYWARD_BUILD_VERSION:-0.3.1-erhai.3}"
+export SKYWARD_DISPLAY_VERSION="${SKYWARD_DISPLAY_VERSION:-0.6.1_Hinser}"
+export SKYWARD_BUILD_VERSION="${SKYWARD_BUILD_VERSION:-0.6.1-erhai.1}"
 ndk_bin="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
 export CC_aarch64_linux_android="${CC_aarch64_linux_android:-$ndk_bin/aarch64-linux-android35-clang}"
 export AR_aarch64_linux_android="${AR_aarch64_linux_android:-$ndk_bin/llvm-ar}"

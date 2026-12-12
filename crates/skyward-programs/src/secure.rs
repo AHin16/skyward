@@ -428,7 +428,7 @@ mod tests {
 
     /// What a weaver named `file` reaches its secure element through.
     fn through(file: &str) -> Option<Through> {
-        WEAVERS.iter().find(|(ending, _)| file.ends_with(ending)).map(|(_, through)| *through)
+        WEAVERS.iter().find(|(ending, ..)| file.ends_with(ending)).map(|(_, through, _)| *through)
     }
 
     #[test]

@@ -84,7 +84,10 @@ pub(crate) fn with_metadata<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
     if mount::is_mount_point(at)? {
         return work();
     }
-    mount::mount_ro(&Path::new(skyward_block::BY_NAME).join("metadata"), at)?;
+    let device = Path::new(skyward_block::BY_NAME).join("metadata");
+    // Startup reads the USB preference before the pages and their mounts.
+    skyward_sys::wait_file(&device, std::time::Duration::from_secs(5))?;
+    mount::mount_ro(&device, at)?;
     let done = work();
     mount::umount(at)?;
     done

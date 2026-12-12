@@ -11,3 +11,6 @@ workspace = true
 anyhow = { workspace = true }
 sha2 = "0.10.9"
 zerocopy = { version = "0.8.63", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

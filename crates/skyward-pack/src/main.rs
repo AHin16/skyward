@@ -427,6 +427,12 @@ fn prepare_oplus_init(rd: &mut Ramdisk, omit_ui: bool) -> Result<bool> {
 }
 
 fn oplus_init(init: &str, omit_ui: bool) -> Result<String> {
+    // The recovery reads its saved ADB setting before asking init to expose
+    // USB debugging. The stock boot rule would open it independently.
+    let init = init.replace(
+        "# Always start adbd on userdebug and eng builds\non fs && property:ro.debuggable=1\n    setprop sys.usb.config adb\n",
+        "",
+    );
     let mut out = format!("import /{}\n", paths::MTP_RC);
     let (mut started, mut service) = (false, false);
     let mut disable = false;
@@ -508,8 +514,8 @@ const BUILD_VERSION: [&str; 3] = [
 /// profiles do, only the timer slack applies here.
 const TASK_PROFILES: &[u8] = include_bytes!("task_profiles.json");
 
-/// The init rules that give the USB port file transfer beside adb, which a
-/// stock recovery does not offer.
+/// The init rules that give the USB port file transfer, beside adb or
+/// alone, which a stock recovery does not offer.
 const MTP_RC: &[u8] = include_bytes!("mtp.rc");
 
 /// A property file without the lines that set any of `names`.
@@ -696,6 +702,25 @@ ro.vendor.build.security_patch=2026-10-01\nro.vendor.build.security_patch_level=
             oplus_init("on init\n    start phoenix_recovery\n", false).is_err(),
             "do not silently build an unknown startup layout"
         );
+    }
+
+    #[test]
+    fn oplus_adb_starts_by_usb_request_instead_of_opening_during_boot() {
+        let stock = concat!(
+            "on init\n    start phoenix_recovery\n",
+            "\nservice recovery /system/bin/recovery\n    user root\n",
+            "\n# Always start adbd on userdebug and eng builds\n",
+            "on fs && property:ro.debuggable=1\n    setprop sys.usb.config adb\n",
+            "\non property:sys.usb.config=adb\n    start adbd\n",
+            "\non property:sys.usb.config=sideload && property:sys.usb.ffs.ready=1\n    setprop sys.usb.state sideload\n",
+            "\non property:sys.usb.config=fastboot\n    start fastbootd\n",
+        );
+        let patched = oplus_init(stock, false).unwrap();
+        assert!(!patched.contains("setprop sys.usb.config adb"));
+        assert!(patched.contains("on property:sys.usb.config=adb\n    start adbd"));
+        assert!(patched.contains("on property:sys.usb.config=sideload"));
+        assert!(patched.contains("on property:sys.usb.config=fastboot\n    start fastbootd"));
+        assert!(std::str::from_utf8(MTP_RC).unwrap().contains("on property:sys.usb.config=mtp &&"));
     }
 
     #[test]

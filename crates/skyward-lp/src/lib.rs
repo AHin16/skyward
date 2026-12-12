@@ -1,12 +1,13 @@
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::mem::size_of;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 use zerocopy::byteorder::little_endian::{U16, U32, U64};
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, Unaligned};
+
+pub mod erhai;
 
 /// Sectors are 512 bytes whatever the storage's block size.
 pub const SECTOR_SIZE: u64 = 512;
@@ -244,6 +245,45 @@ impl Metadata {
         Ok(())
     }
 
+    /// The most bytes [`Metadata::resize`] can make partition `name` hold:
+    /// what it holds, with what lies unaligned right behind its last extent
+    /// and every free region of super's block devices, as far as its group
+    /// may grow.
+    pub fn room(&self, name: &str) -> Result<u64> {
+        let block = u64::from(self.geometry.logical_block_size);
+        ensure!(block != 0 && block.is_multiple_of(SECTOR_SIZE), "logical blocks of {block} bytes are not whole sectors");
+        let per_block = block / SECTOR_SIZE;
+        let index = self.partitions.iter().position(|p| p.name == name).with_context(|| format!("super holds no {name}"))?;
+        let held = self.partitions[index].bytes();
+        let used = self.used();
+        let mut more = 0;
+        if let Some(&Extent::Linear { sectors, device, sector }) = self.partitions[index].extents.last() {
+            let end = sector + sectors;
+            let aligned = align(&self.block_devices[device], end)?;
+            let gap = aligned - end;
+            let free = !used[device].iter().any(|&(start, stop)| start < end + gap && end < stop);
+            if gap != 0 && free && aligned <= self.block_devices[device].size / SECTOR_SIZE {
+                ensure!(gap.is_multiple_of(per_block), "the {gap} sectors behind sector {end} are not whole logical blocks");
+                more += gap;
+            }
+        }
+        for (_, start, stop) in self.free(&used)? {
+            ensure!(
+                start.is_multiple_of(per_block) && (stop - start).is_multiple_of(per_block),
+                "the free sectors {start} to {stop} are not whole logical blocks"
+            );
+            more += stop - start;
+        }
+        let grown = held + more * SECTOR_SIZE;
+        let group = &self.groups[self.partitions[index].group];
+        if group.maximum_size == 0 {
+            return Ok(grown);
+        }
+        let others: u64 = self.partitions.iter().filter(|p| p.group == self.partitions[index].group).map(Partition::bytes).sum::<u64>() - held;
+        let allowed = group.maximum_size.saturating_sub(others) / block * block;
+        Ok(grown.min(allowed).max(held))
+    }
+
     /// Extents of `needed` sectors in all for partition `index` to grow by,
     /// each of whole logical blocks of `per_block` sectors.
     fn take(&self, mut needed: u64, index: usize, per_block: u64) -> Result<Vec<Extent>> {
@@ -350,13 +390,8 @@ fn align(device: &BlockDevice, sector: u64) -> Result<u64> {
 /// or an image of its start. A damaged primary geometry or metadata copy is
 /// replaced by its backup, and the damage is listed in `damaged`.
 pub fn read(super_dev: &Path, slot: u32) -> Result<Metadata> {
-    let file = File::open(super_dev).with_context(|| format!("open {}", super_dev.display()))?;
-    let at = |offset: u64, len: usize| -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; len];
-        file.read_exact_at(&mut buf, offset)
-            .with_context(|| format!("read {len} bytes at {offset} in {}", super_dev.display()))?;
-        Ok(buf)
-    };
+    let mut file = File::open(super_dev).with_context(|| format!("open {}", super_dev.display()))?;
+    let mut at = |offset: u64, len: usize| read_at(&mut file, offset, len);
 
     let mut damaged = Vec::new();
     let geometry = match Geometry::parse(&at(RESERVED_BYTES, GEOMETRY_SIZE as usize)?) {
@@ -412,6 +447,47 @@ pub fn is_geometry(block: &[u8]) -> bool {
     Geometry::parse(block).is_ok()
 }
 
+fn read_at(file: &mut File, offset: u64, len: usize) -> Result<Vec<u8>> {
+    let mut bytes = vec![0; len];
+    file.seek(SeekFrom::Start(offset)).with_context(|| format!("seek to {offset}"))?;
+    file.read_exact(&mut bytes).with_context(|| format!("read {len} bytes at {offset}"))?;
+    Ok(bytes)
+}
+
+fn write_at(file: &mut File, offset: u64, bytes: &[u8]) -> Result<()> {
+    file.seek(SeekFrom::Start(offset)).with_context(|| format!("seek to {offset}"))?;
+    file.write_all(bytes).with_context(|| format!("write {} bytes at {offset}", bytes.len()))
+}
+
+pub fn initialize_image(file: &mut File, md: &Metadata) -> Result<()> {
+    let info = file.metadata()?;
+    ensure!(info.is_file() && info.len() == 0, "a new empty image file is required");
+    let device = md.block_devices.first().context("no block devices")?;
+    ensure!(md.block_devices.len() == 1, "an image has one backing device");
+    let size = device.size;
+    let geometry = &md.geometry;
+    let mut raw = RawGeometry::new_zeroed();
+    raw.magic = U32::new(GEOMETRY_MAGIC);
+    raw.struct_size = U32::new(size_of::<RawGeometry>() as u32);
+    raw.metadata_max_size = U32::new(geometry.metadata_max_size);
+    raw.metadata_slot_count = U32::new(geometry.metadata_slot_count);
+    raw.logical_block_size = U32::new(geometry.logical_block_size);
+    raw.checksum = sha256(raw.as_bytes());
+    Geometry::parse(raw.as_bytes())?;
+    check(md, size)?;
+    let blob = serialize(md)?;
+    ensure!(blob.len() <= geometry.metadata_max_size as usize, "metadata exceeds its allocated space");
+    parse_metadata(geometry, &blob, None)?;
+    file.set_len(size)?;
+    write_at(file, RESERVED_BYTES, raw.as_bytes())?;
+    write_at(file, RESERVED_BYTES + GEOMETRY_SIZE, raw.as_bytes())?;
+    for slot in 0..geometry.metadata_slot_count {
+        write_at(file, geometry.primary_offset(slot), &blob)?;
+        write_at(file, geometry.backup_offset(slot), &blob)?;
+    }
+    file.sync_data().context("flush image metadata")
+}
+
 /// Write `md` over the metadata of each of `slots` in super, as liblp
 /// updates a partition table: where only one copy of a slot's metadata
 /// reads, or the two differ, they are first made the same, so that one of
@@ -421,17 +497,12 @@ pub fn write(super_dev: &Path, md: &Metadata, slots: &[u32]) -> Result<()> {
     let blob = serialize(md)?;
     let mut file = OpenOptions::new().read(true).write(true).open(super_dev).with_context(|| format!("open {}", super_dev.display()))?;
     let size = file.seek(SeekFrom::End(0)).with_context(|| format!("find the size of {}", super_dev.display()))?;
-    let read = |file: &File, offset: u64, len: usize| -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; len];
-        file.read_exact_at(&mut buf, offset).with_context(|| format!("read {len} bytes at {offset} in {}", super_dev.display()))?;
-        Ok(buf)
-    };
-    let put = |file: &File, offset: u64, bytes: &[u8]| -> Result<()> {
-        file.write_all_at(bytes, offset).with_context(|| format!("write {} bytes at {offset} in {}", bytes.len(), super_dev.display()))?;
+    let put = |file: &mut File, offset: u64, bytes: &[u8]| -> Result<()> {
+        write_at(file, offset, bytes).with_context(|| format!("write {}", super_dev.display()))?;
         file.sync_data().with_context(|| format!("flush {}", super_dev.display()))
     };
-    let geometry = Geometry::parse(&read(&file, RESERVED_BYTES, GEOMETRY_SIZE as usize)?)
-        .or_else(|_| Geometry::parse(&read(&file, RESERVED_BYTES + GEOMETRY_SIZE, GEOMETRY_SIZE as usize)?))
+    let geometry = Geometry::parse(&read_at(&mut file, RESERVED_BYTES, GEOMETRY_SIZE as usize)?)
+        .or_else(|_| Geometry::parse(&read_at(&mut file, RESERVED_BYTES + GEOMETRY_SIZE, GEOMETRY_SIZE as usize)?))
         .with_context(|| format!("read the geometry of {}", super_dev.display()))?;
     ensure!(geometry == md.geometry, "{} is laid out as {geometry:?}, and the metadata as {:?}", super_dev.display(), md.geometry);
     let max = geometry.metadata_max_size as usize;
@@ -440,14 +511,14 @@ pub fn write(super_dev: &Path, md: &Metadata, slots: &[u32]) -> Result<()> {
     for &slot in slots {
         ensure!(slot < geometry.metadata_slot_count, "metadata slot {slot} does not exist; super keeps {}", geometry.metadata_slot_count);
         let (primary, backup) = (geometry.primary_offset(slot), geometry.backup_offset(slot));
-        let (first, second) = (copy(&geometry, &read(&file, primary, max)?), copy(&geometry, &read(&file, backup, max)?));
+        let (first, second) = (copy(&geometry, &read_at(&mut file, primary, max)?), copy(&geometry, &read_at(&mut file, backup, max)?));
         match (&first, &second) {
-            (Some(first), second) if second.as_ref() != Some(first) => put(&file, backup, first)?,
-            (None, Some(second)) => put(&file, primary, second)?,
+            (Some(first), second) if second.as_ref() != Some(first) => put(&mut file, backup, first)?,
+            (None, Some(second)) => put(&mut file, primary, second)?,
             _ => {}
         }
-        put(&file, primary, &blob)?;
-        put(&file, backup, &blob)?;
+        put(&mut file, primary, &blob)?;
+        put(&mut file, backup, &blob)?;
     }
     Ok(())
 }

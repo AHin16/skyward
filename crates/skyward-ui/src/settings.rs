@@ -19,9 +19,9 @@ const PARTS: [&str; 5] = ["boot", "system", "data", "media", "modem"];
 /// Where a backup goes, by name.
 const STORAGE: &str = "storage";
 const USB_DRIVE: &str = "usb_drive";
-/// The logs exported, and where they go, by name, in the order of the page
-/// that exports them.
-const LOGS: [&str; 2] = ["recovery", "kernel"];
+/// The logs the page that exports them offers, and where they go, by name,
+/// in the order of the page.
+const LOGS: [&str; 4] = ["recovery", "kernel", "system", "last_start"];
 const LOG_PLACES: [&str; 2] = ["temporary", "storage"];
 
 /// The settings as they are kept. A value missing is the one a recovery
@@ -55,6 +55,8 @@ pub struct Settings {
     pub vibration: f32,
     /// A computer connected over USB is offered internal storage.
     pub file_transfer: bool,
+    /// A computer connected over USB gets a root shell over adb.
+    pub adb: bool,
     /// A network joined keeps its password, so that the recovery joins it by
     /// itself at the next start. A file that names none leaves it on:
     /// joining a network and typing its password again at every start is
@@ -97,8 +99,10 @@ pub struct Backup {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Logs {
-    /// The logs: recovery and kernel.
-    pub kinds: Vec<String>,
+    /// The logs an export leaves out, of recovery, kernel, system and
+    /// last_start: a log a later version offers is exported until it is
+    /// unticked.
+    pub skipped: Vec<String>,
     /// Where they go: temporary, or storage.
     pub to: String,
 }
@@ -143,6 +147,7 @@ impl Settings {
             vibrate: state.vibrate,
             vibration: state.vibration,
             file_transfer: state.file_transfer,
+            adb: state.adb,
             remember_wlan: state.remember_wlan,
             no_splash: state.no_splash,
             install: Install { check_signature: state.check_signature, keep_recovery: state.keep_recovery },
@@ -156,7 +161,7 @@ impl Settings {
                 compress: state.compress,
                 verify: state.verify,
             },
-            logs: Logs { kinds: names(&state.logs, &LOGS), to: LOG_PLACES[state.logs_to].to_string() },
+            logs: Logs { skipped: names(&state.logs.map(|on| !on), &LOGS), to: LOG_PLACES[state.logs_to].to_string() },
         }
     }
 
@@ -207,6 +212,7 @@ impl Settings {
             state.vibration = self.vibration;
         }
         state.file_transfer = self.file_transfer;
+        state.adb = self.adb;
         state.remember_wlan = self.remember_wlan;
         state.no_splash = self.no_splash;
         state.check_signature = self.install.check_signature;
@@ -219,7 +225,7 @@ impl Settings {
         }
         state.compress = self.backup.compress;
         state.verify = self.backup.verify;
-        state.logs = picked(&self.logs.kinds, &LOGS);
+        state.logs = picked(&self.logs.skipped, &LOGS).map(|skipped| !skipped);
         if let Some(at) = LOG_PLACES.iter().position(|place| *place == self.logs.to) {
             state.logs_to = at;
         }
@@ -247,6 +253,11 @@ pub enum Kept {
 }
 
 impl Kept {
+    /// Read the adb preference before opening the USB port or drawing the UI.
+    pub fn adb(&self) -> bool {
+        self.settings().map_or_else(|| Settings::default().adb, |settings| settings.adb)
+    }
+
     /// The settings the file held, if it held any.
     pub fn settings(&self) -> Option<&Settings> {
         match self {
@@ -348,7 +359,7 @@ mod tests {
             backup_to: Place::UsbDrive,
             compress: true,
             verify: false,
-            logs: [false, true],
+            logs: [false, true, true, false],
             logs_to: 1,
             ..State::default()
         };
@@ -373,6 +384,7 @@ mod tests {
         assert_eq!(json["system_time_zone"], "Europe/Rome", "by the name the system gives it");
         assert_eq!(json["backup"]["parts"], serde_json::json!(["boot", "modem"]));
         assert_eq!(json["logs"]["to"], "temporary");
+        assert_eq!(json["logs"]["skipped"], serde_json::json!([]), "every log is exported at first");
         assert_eq!(json["spoken"], "zh-Hans");
         assert!(json.get("language").is_none(), "no language is chosen until one is");
         let never = Settings::of(&State { screen_off: SCREEN_OFF.len() - 1, ..State::default() });
@@ -387,6 +399,10 @@ mod tests {
         assert!(state.dark && state.compress);
         assert_eq!(Settings::of(&state), Settings { dark: true, backup: Backup { compress: true, ..Backup::default() }, ..Settings::default() });
         assert!(!state.language_chosen);
+        let earlier = Settings::read(r#"{ "logs": { "kinds": ["kernel"], "to": "storage" } }"#).unwrap();
+        let mut state = State::default();
+        earlier.apply(&mut state);
+        assert_eq!((state.logs, state.logs_to), ([true; 4], 1), "a file that names the logs taken leaves none out");
         assert!(Settings::read("dark = true").is_err(), "not JSON");
     }
 
@@ -430,7 +446,7 @@ mod tests {
             time_zone: "Mars/Olympus".into(),
             system_time_zone: Some("Mars/Olympus".into()),
             backup: Backup { parts: vec!["boot".into(), "photos".into()], to: "cloud".into(), ..Backup::default() },
-            logs: Logs { kinds: vec!["kernel".into()], to: "printer".into() },
+            logs: Logs { skipped: vec!["recovery".into(), "tides".into()], to: "printer".into() },
             ..Settings::default()
         };
         let mut state = State::default();
@@ -441,7 +457,7 @@ mod tests {
         assert!(!state.language_chosen);
         assert_eq!(state.system_zone, None, "a zone the recovery carries no rules for");
         assert_eq!(state.backup, [true, false, false, false, false], "a part this version has not is left out");
-        assert_eq!(state.logs, [false, true]);
+        assert_eq!(state.logs, [false, true, true, true], "a log this version has not is not one to leave out");
     }
 
     #[test]
@@ -486,5 +502,19 @@ mod tests {
         keeper.remade();
         keeper.due(dark.clone(), 20_000);
         assert_eq!(keeper.due(dark.clone(), 22_000), Some(dark), "erasing takes the file with it, so it is written again");
+    }
+
+    #[test]
+    fn adb_defaults_on_for_old_settings_and_round_trips_independently_of_mtp() {
+        assert!(Kept::Nothing.adb());
+        assert!(Kept::Unreadable.adb());
+        let earlier = Settings::read(r#"{ "file_transfer": false }"#).unwrap();
+        assert!(earlier.adb && !earlier.file_transfer);
+        let off = Settings::of(&State { adb: false, ..State::default() });
+        let kept = Settings::read(&off.text()).unwrap();
+        let mut state = State::default();
+        kept.apply(&mut state);
+        assert!(!Kept::Settings(Box::new(kept)).adb());
+        assert!(!state.adb && state.file_transfer);
     }
 }

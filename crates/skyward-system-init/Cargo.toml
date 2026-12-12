@@ -19,8 +19,10 @@ anyhow = { workspace = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 libc = { workspace = true }
+sha2 = "0.10.9"
 skyward-block = { path = "../skyward-block" }
 skyward-bootimg = { path = "../skyward-bootimg" }
+skyward-lp = { path = "../skyward-lp" }
 skyward-modules = { path = "../skyward-modules" }
 skyward-sys = { path = "../skyward-sys" }
 skyward-systems = { path = "../skyward-systems" }

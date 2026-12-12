@@ -32,6 +32,7 @@ fn plk110_discovers_keys_and_all_supplicant_services() {
         .map(|step| match step {
             Step::Start(p) => p.service.path.rsplit('/').next().unwrap(),
             Step::ServeElements => "OMAPI",
+            Step::Drive(driver) => driver.module,
         })
         .collect();
     assert_eq!(
@@ -41,6 +42,7 @@ fn plk110_discovers_keys_and_all_supplicant_services() {
             "hlosminkdaemon",
             "android.hardware.security.onekeymint-service-qti",
             "android.hardware.gatekeeper-rust-service-qti",
+            "nxp-nci",
             "android.hardware.secure_element-service.qti",
             "OMAPI",
             "android.hardware.weaver-service.nxp",

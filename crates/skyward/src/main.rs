@@ -31,6 +31,8 @@ mod pty;
 mod readings;
 #[cfg(target_os = "android")]
 mod relabel;
+#[cfg(any(target_os = "android", test))]
+mod reset;
 #[cfg(target_os = "android")]
 mod secure;
 #[cfg(target_os = "android")]
@@ -461,7 +463,9 @@ fn main() -> Result<()> {
                 Ok(steps) => programs.extend(keys::programs(&steps)),
                 Err(e) => eprintln!("the programs of the phone's keys are not known: {e:#}"),
             }
-            ui::run(&cfg, &programs, &font, &mono, bcb::Request::default(), start, dump.as_deref(), None)
+            let kept = settings::read()?;
+            skyward_sys::usb::set_adb(kept.adb());
+            ui::run(&cfg, &programs, &font, &mono, kept, bcb::Request::default(), start, dump.as_deref(), None)
         }
     }
 }
@@ -812,10 +816,10 @@ fn adopt_installed_version(slot: skyward_vab::Slot) -> Result<()> {
 }
 
 /// The recovery service. Its own folder is made and its log kept there from
-/// the start, and adb comes up first so a failure later on can be
-/// inspected, file transfer joining it
-/// once the screen starts; then the boot request in misc is read. A
-/// request whose work
+/// the start. The settings kept are read next, for whether adb is on, and
+/// where it is adb comes up before anything else, so a failure later on
+/// can be inspected; file transfer joins the port once the screen starts.
+/// Then the boot request in misc is read. A request whose work
 /// goes on stays in misc until the work is done; any other is cleared at
 /// once, so that any reboot from here boots the system. Failures go to the
 /// kernel log and still end the process, which init then starts again.
@@ -829,12 +833,18 @@ fn recovery() -> Result<()> {
             .with_context(|| format!("open {} to the recovery's other users", skyward_sys::RUN))?;
         let _instance = skyward_sys::instance::acquire(&Path::new(skyward_sys::RUN).join("instance.lock"))?;
         skyward_sys::keep_log(Path::new(skyward_sys::LOG))?;
-        // A recovery that ended with a function of its own in the port took
-        // the port with it; going through "none" takes that function off.
-        if skyward_sys::prop("sys.usb.state").is_some_and(|s| s != "adb") {
-            skyward_sys::usb::set("none", std::time::Duration::from_secs(5))?;
+        #[cfg(target_os = "android")]
+        let kept = settings::read()?;
+        #[cfg(target_os = "android")]
+        skyward_sys::usb::set_adb(kept.adb());
+        let rest = skyward_sys::usb::resting();
+        let usb_timeout = std::time::Duration::from_secs(5);
+        let settled = [skyward_sys::prop("sys.usb.config"), skyward_sys::prop("sys.usb.state")];
+        if !settled.iter().all(|value| value.as_deref() == Some(rest))
+            && let Err(e) = skyward_sys::usb::switch(rest, usb_timeout)
+        {
+            skyward_sys::kmsg(&format!("the USB port did not start in {rest}: {e:#}"))?;
         }
-        skyward_sys::set_prop("sys.usb.config", "adb")?;
         let misc = bcb::misc();
         let message = bcb::read(&misc)?;
         let request = message.request();
@@ -896,7 +906,7 @@ fn recovery() -> Result<()> {
             // shared blocks, which writes to the slot's own.
             let root = Path::new("/");
             bootlog::snapshot("before the screen");
-            let first = match ui::splash(&root.join(ramdisk::FONT), &root.join(ramdisk::MONO)) {
+            let first = match ui::splash(&root.join(ramdisk::FONT), &root.join(ramdisk::MONO), &kept) {
                 Ok(surface) => surface,
                 Err(e) => {
                     bootlog::line(format!("the start screen was not shown: {e:#}"));
@@ -907,7 +917,7 @@ fn recovery() -> Result<()> {
             if !matches!(request.work, bcb::Work::Fastboot | bcb::Work::WipeAb { .. } | bcb::Work::UnshareBlocks) {
                 programs.extend(prepare(&cfg, booted_slot()?)?);
             }
-            let ran = ui::run(&cfg, &programs, &root.join(ramdisk::FONT), &root.join(ramdisk::MONO), request, Screen::Home, None, first);
+            let ran = ui::run(&cfg, &programs, &root.join(ramdisk::FONT), &root.join(ramdisk::MONO), kept, request, Screen::Home, None, first);
             bootlog::line(match &ran {
                 Ok(()) => "the pages closed".to_string(),
                 Err(e) => format!("the pages failed: {e:#}"),
@@ -961,15 +971,15 @@ fn info(config: &str) -> Result<()> {
     let i = skyward_info::collect(&cfg)?;
     println!("model         = {} ({})", i.model, i.codename);
     println!("soc           = {:?}", i.soc);
-    println!("cpu           = {} cores, max {:?} kHz", i.cpu.cores, i.cpu.max_khz);
-    println!("ram           = {} KiB", i.ram_kib);
+    println!("cpu           = {:?}", i.cpu);
+    println!("ram           = {:?} KiB", i.ram_kib);
     println!("panel         = {:?}", i.panel);
     println!("screen        = {:?} in", i.screen);
     println!("os_version    = {:?}", i.os_version);
     println!("android       = {:?}", i.android);
     println!("patch         = {:?}", i.security_patch);
-    println!("kernel        = {}", i.kernel);
-    println!("storage       = {} bytes, free {:?}", i.storage.total, i.storage.free);
+    println!("kernel        = {:?}", i.kernel);
+    println!("storage       = {:?}", i.storage);
     println!("battery       = {:?}", i.battery);
     println!("boot          = {:?}", i.boot);
     println!("recovery      = {}", skyward_info::VERSION);

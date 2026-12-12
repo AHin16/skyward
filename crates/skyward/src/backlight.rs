@@ -32,15 +32,8 @@ impl Backlight {
         Ok(Self { path: dir.join("brightness"), top, level })
     }
 
-    pub(crate) fn unavailable() -> Self {
-        Self { path: PathBuf::new(), top: 0, level: 1 }
-    }
-
-    /// No writes for an unavailable controller or an unchanged raw level.
+    /// Write the brightness only when the raw level changes.
     pub(crate) fn show(&mut self, level: Option<f32>) -> Result<()> {
-        if self.top == 0 {
-            return Ok(());
-        }
         let raw = level.map_or(0, |v| ((v.clamp(0.0, 1.0) * self.top as f32).round() as u32).max(1));
         if raw != self.level {
             fs::write(&self.path, raw.to_string()).with_context(|| format!("write {}", self.path.display()))?;
@@ -125,14 +118,6 @@ mod tests {
             assert_eq!(fs::read_to_string(&file).unwrap(), raw.to_string());
             assert_eq!(light.level, raw);
         }
-    }
-
-    #[test]
-    fn unavailable_backlight_never_writes_an_empty_path() {
-        let mut light = Backlight::unavailable();
-        light.show(Some(0.7)).unwrap();
-        light.show(None).unwrap();
-        assert_eq!(light.level, 1);
     }
 
     #[test]

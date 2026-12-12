@@ -45,6 +45,8 @@ Skyward 是使用 Rust 编写的 recovery，从零开始编写。
 
 ![系统、应用、照片和 IMEI 都可以备份](slides/zh-CN/out/06-backup.png)
 
+备份可添加或修改名称和备注。无法读取的文件会跳过，并在完成后列出遗漏项。恢复来自另一槽位的备份时，确认页会显示写入槽位。
+
 ### 文件管理
 
 ![在 Skyward 中管理手机里的文件](slides/zh-CN/out/07-files.png)
@@ -133,7 +135,7 @@ fastboot reboot recovery
 
 之后连接 WLAN，就可以在“设置”的“Skyward 更新”页面更新到最新版本，也可以在 Skyward 自己的“安装”页面安装解压出来的新版镜像。打开 **自动重新刷入 Skyward** 之后，系统更新或者刷机包覆盖 recovery 分区的时候，Skyward 会重新刷回这些分区。
 
-Skyward 中的 adb 是 root shell，手机上无需授权：手机处于 recovery 的时候，任何人拿到手机和数据线都能访问其中的存储。
+Recovery 的「ADB 调试」默认开启，电脑可通过 USB 使用无需设备端授权的 root shell。可在设置里关闭，重启后沿用该设置。文件传输、ADB sideload 和 fastbootd 仍可使用。
 
 ## 双系统的工作方式
 
@@ -171,16 +173,15 @@ python tools/build-erhai-16.0.3.501.py --stock "/path/to/recovery.img" --ndk "/p
 ```
 
 脚本将通过静态校验的镜像
-`skyward-v0.5.2_Hinser-OP615EL1-OPD2413_16.0.3.501-CN01.img`、
+`skyward-v0.6.1_Hinser-OP615EL1-OPD2413_16.0.3.501-CN01.img`、
 `SHA256SUMS` 和 `build.log` 写入 `out/erhai-16.0.3.501/`。
 
-镜像已通过静态校验，并在一加平板 2 Pro 上验证可进入 Recovery、解密 `/data`。
+此前的 `0.5.2_Hinser` 镜像已在一加平板 2 Pro 上验证可进入 Recovery、解密 `/data`，
 验证使用 ColorOS `16.0.3.501` 底包和 HyperOS 4（Android 17）系统。Skyward 从已安装的
 `system` 分区读取供 KeyMint 使用的系统版本和安全补丁级别，避免被 `my_manifest` 的旧补丁值覆盖。
 双系统切换仍待真机验证。
 
-此版本基于 Skyward `v0.5.2`，包含新版横屏双栏、亮度滑块修复、Wi-Fi 冷启动重试、
-OTA 进度修复，以及时区和多语言更新。Erhai 仍使用底包内的原厂驱动和 HAL。
+`0.6.1_Hinser` 选择合入 Skyward `v0.6.1` 的功能，使用洱海底包内的原厂驱动和 HAL。
 
 ### 其他机型
 
@@ -245,4 +246,4 @@ cargo run --release -p skyward-preview -- target/preview --lang en
 
 ## 许可证
 
-[GPL-3.0-or-later](LICENSE)
+[AGPL-3.0-or-later](LICENSE)

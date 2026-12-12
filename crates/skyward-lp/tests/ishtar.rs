@@ -1,5 +1,5 @@
 use skyward_lp::{read, read_image, write, Extent, Geometry, ATTR_READONLY, ATTR_UPDATED, HEADER_FLAG_VIRTUAL_AB_DEVICE};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// The first 405504 bytes of the super partition of a Xiaomi 13 Ultra on
@@ -24,6 +24,31 @@ const PRIMARY_GEOMETRY: usize = 4096;
 const BACKUP_GEOMETRY: usize = 8192;
 /// Primary metadata copy of slot 1: after both geometry blocks and slot 0.
 const PRIMARY_SLOT_1: usize = 12288 + 65536;
+
+#[test]
+fn initializes_a_private_super_image_with_readable_backup() {
+    let mut metadata = read(fixture(), 1).unwrap();
+    metadata.geometry.metadata_slot_count = 1;
+    metadata.partitions.clear();
+    metadata.block_devices.truncate(1);
+    metadata.block_devices[0].partition_name = "skyward_erhai".into();
+    metadata.block_devices[0].size = 4 << 20;
+    let path = std::env::temp_dir().join(format!("skyward-lp-new-image-{}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut image = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
+    skyward_lp::initialize_image(&mut image, &metadata).unwrap();
+    assert_eq!(image.metadata().unwrap().len(), 4 << 20);
+    assert_eq!(read(&path, 0).unwrap(), metadata);
+    drop(image);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[12288] ^= 0xff;
+    std::fs::write(&path, bytes).unwrap();
+    let mut recovered = read(&path, 0).unwrap();
+    assert_eq!(recovered.damaged.len(), 1);
+    recovered.damaged.clear();
+    assert_eq!(recovered, metadata);
+    std::fs::remove_file(path).unwrap();
+}
 
 #[test]
 fn reads_slot_b() {
@@ -189,6 +214,46 @@ fn a_partition_takes_no_more_than_super_or_its_group_holds() {
 }
 
 #[test]
+fn the_room_a_partition_has_is_the_most_it_can_be_made_to_hold() {
+    let md = read(fixture(), 1).unwrap();
+    let free = (FREE.end - FREE.start) * 512;
+    // In a super whose regions begin on whole mebibytes, system_b shrunk
+    // ends 1608 sectors short of where the next may begin, and those are
+    // its alone to take.
+    let mut shrunk = md.clone();
+    shrunk.block_devices[0].alignment = 1_048_576;
+    shrunk.resize("system_b", 104_857_600).unwrap();
+    for md in [&md, &shrunk] {
+        for partition in &md.partitions {
+            let room = md.room(&partition.name).unwrap();
+            md.clone().resize(&partition.name, room).unwrap_or_else(|e| panic!("{} at its room of {room}: {e:#}", partition.name));
+            assert!(md.clone().resize(&partition.name, room + 1).is_err(), "{} takes a block more than its room of {room}", partition.name);
+        }
+    }
+    let held = md.partition("vendor_b").unwrap().bytes();
+    assert_eq!(md.room("vendor_b").unwrap(), held + free, "what it holds and the hole");
+    // vendor_dlkm_b ends where a region begins, and has the free regions.
+    let regions = shrunk.room("vendor_dlkm_b").unwrap() - shrunk.partition("vendor_dlkm_b").unwrap().bytes();
+    assert_eq!(shrunk.room("system_b").unwrap(), 104_857_600 + 1608 * 512 + regions);
+    assert!(md.room("no_such_b").is_err());
+
+    // A group that holds all it may leaves its partitions what they hold,
+    // and one that holds more than it may no less.
+    let mut full = md.clone();
+    let group = full.partition("vendor_b").unwrap().group;
+    let grouped: u64 = full.partitions.iter().filter(|p| p.group == group).map(|p| p.bytes()).sum();
+    let held = full.partition("vendor_b").unwrap().bytes();
+    full.groups[group].maximum_size = grouped + 4096 + 100;
+    assert_eq!(full.room("vendor_b").unwrap(), held + 4096, "whole logical blocks of what its group has left");
+    full.groups[group].maximum_size = grouped;
+    assert_eq!(full.room("vendor_b").unwrap(), held);
+    full.groups[group].maximum_size = grouped - 4096;
+    assert_eq!(full.room("vendor_b").unwrap(), held);
+    full.groups[group].maximum_size = 0;
+    assert_eq!(full.room("vendor_b").unwrap(), held + free, "a group with no limit");
+}
+
+#[test]
 fn a_partition_that_shrinks_gives_up_its_last_sectors() {
     let mut md = read(fixture(), 1).unwrap();
     md.resize("system_b", 104_857_600).unwrap();
@@ -215,8 +280,10 @@ fn resized_metadata_reads_back_from_every_slot_it_is_written_to() {
     write(&path, &md, &[0, 1]).unwrap();
     let (a, b, untouched) = (read(&path, 0), read(&path, 1), read(&path, 2));
     // With the primary copy of slot 1 damaged, its backup reads the same.
-    let data = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-    std::os::unix::fs::FileExt::write_all_at(&data, &[0xff; 16], PRIMARY_SLOT_1 as u64 + 300).unwrap();
+    let mut data = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    data.seek(SeekFrom::Start(PRIMARY_SLOT_1 as u64 + 300)).unwrap();
+    data.write_all(&[0xff; 16]).unwrap();
+    drop(data);
     let from_backup = read(&path, 1);
     std::fs::remove_file(&path).unwrap();
     assert_eq!(a.unwrap(), md);
@@ -235,8 +302,9 @@ fn a_copy_that_no_longer_reads_is_made_good_before_the_new_one_is_written() {
     // backup of slot 0.
     let backup = 12288 + 65536 * 4;
     let damage = |at: usize| {
-        let data = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-        std::os::unix::fs::FileExt::write_all_at(&data, &[0xff; 16], at as u64 + 300).unwrap();
+        let mut data = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        data.seek(SeekFrom::Start(at as u64 + 300)).unwrap();
+        data.write_all(&[0xff; 16]).unwrap();
     };
     damage(backup);
     // Metadata too large to write stops before either copy is touched.

@@ -24,6 +24,8 @@ skyward-sys = { path = "../skyward-sys" }
 skyward-lp = { path = "../skyward-lp" }
 
 [dev-dependencies]
+skyward-backup = { path = "../skyward-backup" }
+skyward-files = { path = "../skyward-files" }
 tempfile = "3.27.0"
 # The record of kept networks is tested on the host, through the same
 # `remembered.rs` the phone runs: its format lives in this crate.

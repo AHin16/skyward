@@ -6,7 +6,7 @@ use std::io::Write;
 use std::sync::Mutex;
 
 /// A RAM-backed log; never use reserved boot-control partition space.
-const FILE: &str = "/skyward/run/boot.log";
+pub(crate) const FILE: &str = "/skyward/run/boot.log";
 
 const LEN: usize = 48 * 1024;
 

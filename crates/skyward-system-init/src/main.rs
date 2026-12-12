@@ -32,6 +32,9 @@
 
 use anyhow::{Context, Result};
 
+#[cfg(any(test, target_os = "android"))]
+mod erhai_probe;
+
 /// The longest reason a request in misc carries, which shares the
 /// arguments' 768 bytes with the rest of the request.
 const REASON_MAX: usize = 600;
@@ -88,7 +91,10 @@ unsafe extern "C" fn main(argc: libc::c_int, argv: *const *const libc::c_char) -
         _ => unsafe { std::ffi::CStr::from_ptr(*argv) }.to_bytes(),
     };
     match std::path::Path::new(std::ffi::OsStr::from_bytes(started_as)).file_name().and_then(|n| n.to_str()) {
-        Some("map") => sys::map(),
+        Some("map") => {
+            let erhai = argc == 2 && unsafe { std::ffi::CStr::from_ptr(*argv.add(1)) }.to_bytes() == b"--coloros-erhai";
+            sys::map(erhai)
+        }
         _ => sys::init(),
     }
 }
@@ -101,18 +107,20 @@ fn main() {
 
 #[cfg(target_os = "android")]
 mod sys {
-    use super::{loading, reason, stalled, uevent};
+    use super::{erhai_probe, loading, reason, stalled, uevent};
     use anyhow::{bail, ensure, Context, Result};
+    use sha2::{Digest, Sha256};
     use skyward_block::area::HEADER;
     use skyward_block::{dm, BY_NAME};
     use skyward_bootimg::{BootImage, Ramdisk};
+    use skyward_lp::erhai;
     use skyward_sys::bcb::{self, Bcb};
     use skyward_systems::boot::{Start, INIT, START};
     use std::ffi::CString;
     use std::fs::{self, File, OpenOptions};
     use std::io::Write;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::FileExt;
+    use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
     use std::os::unix::io::{AsRawFd, FromRawFd};
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -132,6 +140,7 @@ mod sys {
     /// The root, laid out as a device, and where its node goes.
     const ROOT_DEVICE: &str = "skyward-root";
     const ROOT_NODE: &str = "/dev/skyward-root";
+    const ERHAI_DEVICES: &str = "/dev/block/skyward-erhai";
     const NEW_ROOT: &str = "/root";
     const MISC_NODE: &str = "/dev/block/misc";
     /// The device-mapper's control node, where the device-mapper code
@@ -599,6 +608,11 @@ mod sys {
     /// the recovery comes up from in place is out of reach, and a hand-over
     /// that fails restarts into the recovery.
     fn boot(start: &Start, before: &Bcb) -> Result<!> {
+        if erhai_probe::matches(&start.id, &start.filesystem)? {
+            probe_coloros(start)?;
+            report("ColorOS first-stage mount check passed. Use Dual boot to return to the installed system.");
+            to_recovery(Otherwise::Restart);
+        }
         step("laying the root out");
         let node = root(start)?;
         step("mounting the root");
@@ -633,13 +647,128 @@ mod sys {
         to_recovery(Otherwise::Restart)
     }
 
-    /// Lay the root out for a system's own first ramdisk and print its
-    /// node.
-    pub fn map() -> ! {
+    fn map_coloros(path: &str, capacity: u64, probe: bool) -> Result<&'static str> {
+        let device = dm::status(ROOT_DEVICE)?.context("Erhai root mapping disappeared")?;
+        let info = fs::symlink_metadata(path)?;
+        ensure!(info.file_type().is_block_device() && info.rdev() == libc::makedev(device.0, device.1), "unexpected Erhai root device node");
+        let root = File::open(path)?;
+        let metadata = skyward_lp::read_with(|offset, length| {
+            ensure!(length <= 4096 && offset <= 16384, "unexpected Erhai metadata region");
+            let mut bytes = vec![0; length];
+            root.read_exact_at(&mut bytes, offset)?;
+            Ok(bytes)
+        }, 0)?;
+        let mappings = erhai::mappings(&metadata, capacity)?;
+        fs::create_dir(ERHAI_DEVICES).context("create Erhai block device directory")?;
+        let mut mapped = Vec::new();
+        let result = (|| -> Result<()> {
+            for part in mappings {
+                let name = format!("skyward-erhai-{}", part.name);
+                let path = format!("{ERHAI_DEVICES}/{}", part.name);
+                let target = dm::Target::Linear { sectors: part.sectors, device, offset: part.sector };
+                let dev = dm::activate(&name, &[target], part.readonly || probe)?;
+                mapped.push((name, path.clone()));
+                node(&path, libc::S_IFBLK, 0o600, dev)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            for (name, path) in mapped.into_iter().rev() {
+                if let Err(cleanup) = dm::remove(&name) {
+                    eprintln!("map: remove {name}: {cleanup:#}");
+                }
+                let _ = fs::remove_file(path);
+            }
+            let _ = fs::remove_dir(ERHAI_DEVICES);
+            return Err(error);
+        }
+        Ok(ERHAI_DEVICES)
+    }
+
+    fn check_coloros_base() -> Result<()> {
+        let suffix = skyward_block::slot_suffix()?.context("missing boot slot")?;
+        ensure!(matches!(suffix.as_str(), "_a" | "_b"), "unexpected boot slot {suffix}");
+        for partition in erhai_probe::BASE {
+            let name = format!("{partition}{suffix}");
+            step(&format!("checking {name} against the ColorOS base"));
+            by_name(&name)?;
+            let mut source = File::open(format!("{BY_NAME}/{name}"))?;
+            let mut hash = Sha256::new();
+            std::io::copy(&mut source, &mut hash)?;
+            let digest = format!("{:x}", hash.finalize());
+            ensure!(erhai_probe::base_matches(partition, &digest), "{name} has an unrecognized SHA-256: {digest}");
+        }
+        Ok(())
+    }
+
+    fn probe_coloros(start: &Start) -> Result<()> {
+        check_coloros_base()?;
+        step("mapping the private Erhai image read-only");
+        let device = root(start)?;
+        map_coloros(device, start.root.size - HEADER, true)?;
+        let result = (|| -> Result<()> {
+            for (name, kind, options) in erhai_probe::MOUNTS {
+                step(&format!("checking the private {name} mount"));
+                let target = format!("{NEW_ROOT}/{name}");
+                fs::create_dir(&target).with_context(|| format!("create {target}"))?;
+                let source = format!("{ERHAI_DEVICES}/{name}");
+                let flags = libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+                let checked = mount(&source, &target, Some(kind), flags, options).and_then(|()| {
+                    match name {
+                        "system" => {
+                            ensure!(Path::new(&target).join("system/bin/init").is_file(), "private system is missing Android init");
+                        }
+                        "vendor" => {
+                            let fstab = fs::read(Path::new(&target).join("etc/fstab.qcom"))?;
+                            ensure!(format!("{:x}", Sha256::digest(&fstab)) == erhai_probe::STOCK_FSTAB, "private vendor fstab differs from the inspected ROM");
+                        }
+                        _ => {}
+                    }
+                    Ok(())
+                });
+                let removed = unmount(&target, 0).and_then(|()| {
+                    fs::remove_dir(&target).with_context(|| format!("remove {target}"))
+                });
+                checked.and(removed)?;
+            }
+            Ok(())
+        })();
+        let cleanup = erhai::SYSTEM_PARTITIONS.into_iter().chain(["metadata", "userdata"]).try_for_each(|name| {
+            dm::remove(&format!("skyward-erhai-{name}"))?;
+            fs::remove_file(format!("{ERHAI_DEVICES}/{name}"))?;
+            Ok::<(), anyhow::Error>(())
+        }).and_then(|()| fs::remove_dir(ERHAI_DEVICES).context("remove Erhai device directory"));
+        match (result, cleanup) {
+            (Err(test), Err(cleanup)) => Err(test.context(format!("cleanup after mount check: {cleanup:#}"))),
+            (test, cleanup) => test.and(cleanup),
+        }
+    }
+
+    /// Lay the root out for a system's own first ramdisk and print its node.
+    pub fn map(coloros_erhai: bool) -> ! {
         let done = (|| -> Result<&'static str> {
             let start = read_start()?;
+            if coloros_erhai {
+                ensure!(start.id == erhai::PACKAGE_ID && start.filesystem == "raw", "Erhai mapping requires the Erhai secondary package");
+                match fs::symlink_metadata(ROOT_NODE) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error).context("check Erhai root device node"),
+                    Ok(_) => bail!("{ROOT_NODE} already exists"),
+                }
+            }
             fs::create_dir_all(BY_NAME).with_context(|| format!("make {BY_NAME}"))?;
-            root(&start)
+            let path = root(&start)?;
+            if !coloros_erhai {
+                return Ok(path);
+            }
+            let mapped = map_coloros(path, start.root.size - HEADER, false);
+            if mapped.is_err() {
+                if let Err(error) = dm::remove(ROOT_DEVICE) {
+                    eprintln!("map: remove {ROOT_DEVICE}: {error:#}");
+                }
+                let _ = fs::remove_file(path);
+            }
+            mapped
         })();
         match done {
             Ok(node) => {

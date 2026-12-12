@@ -57,6 +57,9 @@ merged, super and the logical partitions in it are not flashed.
 
 ![Back up the system, apps, photos and IMEI](slides/en/out/06-backup.png)
 
+Backups can have an editable name and note. Skyward lists unreadable files it
+skipped and shows the destination slot before restoring a backup of the other slot.
+
 ### File manager
 
 ![Manage the phone's files in Skyward](slides/en/out/07-files.png)
@@ -160,8 +163,9 @@ Skyward update page in Settings; a newer image, unzipped, also installs from its
 Install page. With **Flash Skyward again** on, a system update or zip that writes
 over the recovery partitions gets Skyward back in them.
 
-adb in Skyward is a root shell that needs no authorization on the phone: anyone
-with the phone and a cable can reach its storage while it is in recovery.
+ADB debugging is on by default and offers a root shell over USB without
+on-device authorization. Settings remembers whether it is enabled. File
+transfer, ADB sideload and fastbootd remain available with debugging off.
 
 ## How dual boot works
 
@@ -234,18 +238,17 @@ python tools/build-erhai-16.0.3.501.py --stock "/path/to/recovery.img" --ndk "/p
 ```
 
 The script writes the verified image
-`skyward-v0.5.2_Hinser-OP615EL1-OPD2413_16.0.3.501-CN01.img`,
+`skyward-v0.6.1_Hinser-OP615EL1-OPD2413_16.0.3.501-CN01.img`,
 `SHA256SUMS`, and `build.log` to `out/erhai-16.0.3.501/`.
 
-The image passed static validation. Booting Skyward and decrypting `/data` were
-verified on a OnePlus Pad 2 Pro with the ColorOS `16.0.3.501` firmware base and
+Booting Skyward and decrypting `/data` were verified with `0.5.2_Hinser`
+on a OnePlus Pad 2 Pro with the ColorOS `16.0.3.501` firmware base and
 HyperOS 4 (Android 17). Skyward takes the OS version and security patch level
 for KeyMint from the installed `system` partition, so an older patch level in
 `my_manifest` cannot override it.
 
-This build includes the Skyward `v0.5.2` landscape layout, brightness slider fix,
-Wi-Fi cold-start retry, OTA progress, time zones, and translations. Erhai uses
-the drivers and HALs from its installed stock firmware.
+`0.6.1_Hinser` incorporates selected Skyward `v0.6.1` features and uses the
+drivers and HALs from the Erhai stock firmware.
 
 ### Other devices
 
@@ -330,4 +333,4 @@ for two texts that run into each other.
 
 ## License
 
-[GPL-3.0-or-later](LICENSE)
+[AGPL-3.0-or-later](LICENSE)

@@ -167,6 +167,26 @@ impl Face {
         span
     }
 
+    /// How far along the line the pen stands before each character of
+    /// `text` set at `em_px` and after the last, kerning and all: one
+    /// more place than the text has characters.
+    pub fn stops(&self, text: &str, em_px: f32) -> Vec<f32> {
+        let scale = self.scale(em_px);
+        let scaled = self.font.as_scaled(scale);
+        let (mut pen, mut prev) = (0.0, None);
+        let mut stops = vec![0.0];
+        for ch in text.chars() {
+            let (id, advance) = self.glyph(ch, scale);
+            if let Some(p) = prev {
+                pen += scaled.kern(p, id);
+            }
+            pen += advance;
+            prev = Some(id);
+            stops.push(pen);
+        }
+        stops
+    }
+
     fn bounds(&self, ch: char, em_px: f32) -> (f32, f32) {
         let glyph = self.font.glyph_id(ch).with_scale_and_position(self.scale(em_px), ab_glyph::point(0.0, 0.0));
         let og = self.font.outline_glyph(glyph).unwrap_or_else(|| panic!("font has no outline for {ch:?}"));
@@ -287,9 +307,12 @@ impl Fonts {
     }
 
     pub fn load_with(path: impl AsRef<Path>, index: u32, mono: impl AsRef<Path>, w: &Weights) -> Result<Self> {
-        // One copy of the bytes backs every weight instance.
-        let data = leak(path.as_ref())?;
-        let mono_data = leak(mono.as_ref())?;
+        Self::from_bytes(leak(path.as_ref())?, index, leak(mono.as_ref())?, w)
+    }
+
+    /// The faces over font files already read: one copy of the bytes backs
+    /// every weight instance.
+    fn from_bytes(data: &'static [u8], index: u32, mono_data: &'static [u8], w: &Weights) -> Result<Self> {
         let face = |wght: f32| Face::new(data, index, wght);
         Ok(Fonts {
             title: face(w.title)?,
@@ -327,11 +350,17 @@ impl Fonts {
     }
 }
 
-/// The typefaces the recovery image carries, from the repository.
+/// The typefaces the recovery image carries, from the repository. Their
+/// files are read once for the whole test program: each read is kept for
+/// the life of the process, and MiSans alone is 20 MB.
 #[cfg(test)]
 pub(crate) fn bundled() -> Fonts {
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../resources/fonts");
-    Fonts::load(format!("{dir}/MiSansVF.ttf"), 0, format!("{dir}/KirkMono-Regular.ttf")).unwrap()
+    static FILES: std::sync::OnceLock<(&'static [u8], &'static [u8])> = std::sync::OnceLock::new();
+    let &(data, mono) = FILES.get_or_init(|| {
+        let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../resources/fonts"));
+        (leak(&dir.join("MiSansVF.ttf")).unwrap(), leak(&dir.join("KirkMono-Regular.ttf")).unwrap())
+    });
+    Fonts::from_bytes(data, 0, mono, &STOCK_WEIGHTS).unwrap()
 }
 
 #[cfg(test)]

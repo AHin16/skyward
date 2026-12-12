@@ -5,7 +5,7 @@
 use crate::canvas::{Canvas, Run};
 use crate::charge;
 use crate::color::Rgba;
-use crate::editor::{self, Editor};
+use crate::editor::{self, EditAct, EditKey, EditPart, Editor, Under};
 use crate::files::{self, FileType};
 use crate::fling::{Fling, Tracker};
 use crate::fmt;
@@ -14,6 +14,7 @@ use crate::font::Fonts;
 use crate::geom::Rect;
 use crate::glow::{self, GlowClock};
 use crate::lang::{same, Lang, Text};
+use crate::line::Line;
 use crate::motion::{self, Spring};
 use crate::pages::{self, Band, Ctx};
 use crate::sprite::{Blurs, Sprite};
@@ -24,19 +25,22 @@ use crate::texts;
 use crate::theme::Theme;
 use crate::widgets::{self, Bar, Bolt, Cap, Layer, WlanMark};
 use skyward_info::DeviceInfo;
-use skyward_install::{Event, ImageKind, Outcome, Place as FlashPlace, Reflash, Refusal, Stage, Target as FlashTarget};
+use skyward_install::{Candidate as FlashCandidate, Event, ImageKind, Outcome, Place as FlashPlace, Reflash, Refusal, Stage, Target as FlashTarget};
 use skyward_net::download::{Failure, Progress};
 use skyward_net::github::{Build, Newest};
 use skyward_net::release::{Release, Unanswered};
 use skyward_net::supplicant::Security;
 use skyward_net::wlan::{Joined, Network, Power, Stage as Joining, Traffic, Wlan};
-use skyward_systems::{Overview, Who};
+use skyward_systems::{Other, Overview, Who};
 use skyward_vab::{BootSlots, Hold, Slot, SnapshotState, Standing};
+use std::borrow::Cow;
+use std::collections::BTreeSet;
 
 mod act;
 mod backup;
 mod decrypt;
 mod draw;
+mod editing;
 mod entry;
 mod filesystem;
 mod frame;
@@ -58,6 +62,7 @@ mod split;
 mod terminal;
 #[cfg(test)]
 mod testing;
+mod typing;
 mod update;
 mod wipe;
 mod wlan;
@@ -89,6 +94,9 @@ pub enum Screen {
     Settings,
     Reboot,
     Wipe,
+    /// A factory reset: what it leaves of internal storage, what it erases
+    /// and what stays.
+    FactoryReset,
     /// Mounting and unmounting the slot's partitions.
     Mount,
     Install,
@@ -110,6 +118,10 @@ pub enum Screen {
     Restore,
     /// One backup, and what to restore from it.
     RestoreBackup,
+    /// A backup's name and note, typed on the screen's keyboard: those of
+    /// the one the backup page is about to make, or of the one the restore
+    /// page shows.
+    BackupName,
     /// Backing up or restoring under way, and how it ended.
     BackupJob,
     /// Tools for the experienced: files, a terminal, the logs.
@@ -119,8 +131,11 @@ pub enum Screen {
     FileInfo,
     /// The permission bits of the entry the file page shows, a switch each.
     Permissions,
-    /// A text file, changed on the screen's keyboard and then saved.
+    /// A text file, read, changed on the screen's keyboard and saved.
     Editor,
+    /// The file the editor shows has changes not saved, and is about to
+    /// be left: whether to save them first is the user's to choose.
+    Unsaved,
     Terminal,
     /// Giving the data partition's files the SELinux labels the installed
     /// system's rules give them: what it does and a swipe to start, then
@@ -176,11 +191,20 @@ pub enum Screen {
     /// A new name for the entry the file page shows, typed on the screen's
     /// keyboard.
     Rename,
+    /// The name of a folder to make in the folder the file manager shows,
+    /// typed on the screen's keyboard.
+    NewFolder,
+    /// The name of a file to make there and open in the editor, typed on
+    /// the screen's keyboard.
+    NewFile,
     /// The folder an entry is copied or moved to already holds that name;
     /// what to do is the user's to choose.
     Clash,
     /// Copying, moving or deleting under way, and how it ended.
     FileJob,
+    /// The entries ticked in the file manager, about to be deleted: how
+    /// many, and a swipe to confirm.
+    DeleteEntries,
     /// The WLAN switch, the network chosen and how joining it goes, and
     /// the networks in range.
     Wlan,
@@ -202,10 +226,12 @@ pub enum Confirm {
     Restore,
     /// Start next from the slot chosen on the slot page.
     Slot,
-    /// Erase all user data, as the system offered when it could not start.
+    /// Carry out the factory reset its page has set.
     FactoryReset,
     /// Delete the entry the file page shows.
     DeleteEntry,
+    /// Delete the entries ticked in the file manager.
+    DeleteEntries,
     /// Delete the backup the restore page shows.
     DeleteBackup,
     /// Install the update that waits to be agreed to.
@@ -249,6 +275,8 @@ pub enum Action {
     RebootTarget(usize),
     /// Choose or leave out what the wipe page erases.
     WipeItem(Wipe),
+    /// Choose what a factory reset leaves of internal storage.
+    ResetKeep(Keep),
     /// A slider's track: touching or dragging it sets the slider's level.
     Slider(Slider),
     /// Mount or unmount the mount page's partition at this index.
@@ -286,9 +314,15 @@ pub enum Action {
     OpenBackup(usize),
     /// Tick or untick a part of the backup being restored.
     RestorePart(usize),
+    /// Open the page a backup's name and note are typed on, the keyboard
+    /// typing into this one of them: for the backup about to be made, on
+    /// the backup page, and for the one shown, on the restore page.
+    NameBackup(BackupField),
+    /// Type into this field of the page that names a backup.
+    TypeIntoBackup(BackupField),
     /// Stop backing up, or checking a backup before it is restored.
     StopBackup,
-    /// Tick or untick a log to export: the recovery's, the kernel's.
+    /// Tick or untick a log to export, by its place in [`LOGS`].
     LogPart(usize),
     /// Save the logs to the temporary folder, or to internal storage.
     LogsTo(usize),
@@ -303,8 +337,11 @@ pub enum Action {
     SystemSize(usize),
     /// A key of the on-screen keyboard.
     Type(Cap),
-    /// A key of the row above the keyboard, the terminal's or the editor's.
+    /// A key of the terminal's row above the keyboard.
     TermKey(TermKey),
+    /// A part of the editor page: a key of its rows above the keyboard, a
+    /// handle of the selection, or another of its controls.
+    Edit(EditPart),
     /// Empty the search field.
     ClearSearch,
     /// Leave the search, by the round button beside its field.
@@ -323,9 +360,28 @@ pub enum Action {
     /// Pick the entry the file page shows to copy or move, and look for
     /// where it goes.
     PickEntry(FileOp),
-    /// Copy or move the entry picked into the folder shown.
+    /// Open the list of what can be done in the folder the file manager
+    /// shows, under the round button that opens it.
+    OpenFolderMenu,
+    /// Have the file manager's entries ticked, to copy, move or delete
+    /// several at once.
+    TickEntries,
+    /// Open the page a folder to make in the folder shown is named on.
+    NewFolder,
+    /// Open the page a file to make in the folder shown is named on.
+    NewFile,
+    /// Tick the entry at this place in the folder, or take its tick away.
+    TickEntry(usize),
+    /// Tick every entry of the folder, or none once all are.
+    TickAll,
+    /// Pick the entries ticked to copy or move, and look for where they
+    /// go.
+    PickTicked(FileOp),
+    /// Open the page that asks before the entries ticked are deleted.
+    DeleteTicked,
+    /// Copy or move the entries picked into the folder shown.
     Paste,
-    /// Put the entry picked down again.
+    /// Put the entries picked down again.
     Unpick,
     /// Give the entry the file page shows a new name.
     RenameEntry,
@@ -335,6 +391,9 @@ pub enum Action {
     InstallEntry,
     /// Write the file the editor page shows as it now stands.
     SaveText,
+    /// Leave the file the editor shows with its changes not saved: after
+    /// saving them, or without them.
+    LeaveEditor { save: bool },
     /// Open the page of the permissions of the entry the file page shows.
     OpenPermissions,
     /// Turn this permission bit of the entry the file page shows on or off.
@@ -374,6 +433,9 @@ pub enum Action {
     AddNetwork,
     /// Type into this field of the page that adds a network.
     TypeInto(Field),
+    /// The field of a page that has one: a finger on its text puts the
+    /// cursor there.
+    Caret,
     /// Open the protections a network added by hand can have.
     ChooseSecurity,
     /// Take this protection, and close the list.
@@ -399,12 +461,23 @@ pub enum Action {
     Unavailable(&'static str),
 }
 
-/// One finger, in screen pixels.
+/// What a finger on the glass does, in screen pixels: the finger by the
+/// number the panel follows it under from when it comes down until it
+/// lifts, then where it is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Touch {
-    Down(f32, f32),
-    Move(f32, f32),
-    Up,
+    Down(u32, f32, f32),
+    Move(u32, f32, f32),
+    Up(u32),
+}
+
+impl Touch {
+    /// The finger's number.
+    pub fn finger(self) -> u32 {
+        match self {
+            Touch::Down(finger, ..) | Touch::Move(finger, ..) | Touch::Up(finger) => finger,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -442,6 +515,8 @@ pub enum Effect {
     Screenshot { storage: bool },
     /// Offer internal storage to a computer over USB, or stop.
     FileTransfer(bool),
+    /// Give a computer connected over USB a root shell over adb, or stop.
+    Adb(bool),
     /// Start receiving a package over USB.
     Sideload,
     /// Start installing the file at this path from the top of a place,
@@ -497,13 +572,18 @@ pub enum Effect {
     /// recovery runs from the slot's partitions, then show its pages with
     /// [`App::enter_recovery`].
     EnterRecovery,
-    /// Erase all user data, as a factory reset does, telling how it goes
-    /// with [`App::erase_at`] and [`App::erase_ended`].
-    FactoryReset,
-    /// Erase what the wipe page has chosen, [`Wipe::All`] as a factory
-    /// reset does, telling how it goes with [`App::erase_at`],
-    /// [`App::erase_progress`] and [`App::erase_ended`].
+    /// Carry out a factory reset that leaves `keep` of internal storage
+    /// and, with `systems`, the second system, telling how it goes with
+    /// [`App::erase_at`] and [`App::erase_ended`].
+    FactoryReset { keep: Keep, systems: bool },
+    /// Erase what the wipe page has chosen, telling how it goes with
+    /// [`App::erase_at`], [`App::erase_progress`] and [`App::erase_ended`].
     Wipe(Vec<Wipe>),
+    /// Measure what each part of the data partition takes and tell which
+    /// update holds a factory reset back, with [`App::wipe_measured`],
+    /// [`App::wipe_others`], [`App::wipe_modules`] and
+    /// [`App::reset_held`].
+    MeasureWipe,
     /// Install the update held for the user to agree to.
     Install,
     /// Forget what the system asked of the recovery, so that the next start
@@ -519,12 +599,19 @@ pub enum Effect {
     ShellTo(String),
     /// Send these bytes to the shell, as typed.
     TermInput(Vec<u8>),
-    /// Copy or move an entry into a folder; with no choice made yet, a name
-    /// taken there is told with [`App::file_clash`] instead of going on.
-    Paste { op: FileOp, path: String, into: String, clash: Option<ClashChoice> },
+    /// Copy or move entries into a folder; with no choice made yet, names
+    /// taken there are told with [`App::file_clash`] instead of going on.
+    Paste { op: FileOp, paths: Vec<String>, into: String, clash: Option<ClashChoice> },
     /// Give an entry a new name; how it went comes back with
     /// [`App::renamed`].
     Rename { path: String, name: String },
+    /// Make a folder of this name in the folder `into`; how it went comes
+    /// back with [`App::folder_made`], after the folder is listed again.
+    MakeFolder { into: String, name: String },
+    /// Make an empty file of this name in the folder `into`; how it went
+    /// comes back with [`App::file_made`], after the folder is listed
+    /// again.
+    MakeFile { into: String, name: String },
     /// Give an entry these permission bits; how it went comes back with
     /// [`App::mode_set`].
     SetMode { path: String, mode: u32 },
@@ -532,12 +619,12 @@ pub enum Effect {
     /// [`editor::MAX_BYTES`] and one byte more, telling what it holds with
     /// [`App::text_opened`].
     OpenText(String),
-    /// Write `text` as the contents of the file at `path`, which keeps what
-    /// it has beside them; how it went comes back with
+    /// Write `bytes` as the contents of the file at `path`, which keeps
+    /// what it has beside them; how it went comes back with
     /// [`App::text_saved`].
-    SaveText { path: String, text: String },
-    /// Delete an entry, folders whole.
-    Delete(String),
+    SaveText { path: String, bytes: Vec<u8> },
+    /// Delete entries, folders whole.
+    Delete(Vec<String>),
     /// Stop the work on files under way.
     StopJob,
     /// Give the data partition's files the SELinux labels the installed
@@ -556,15 +643,19 @@ pub enum Effect {
     /// making the data partition afresh as another filesystem is a factory
     /// reset, which tells as erasing tells.
     Filesystem { name: String, action: FsAction },
-    /// Save the logs chosen, the recovery's own and the kernel's, into a
+    /// Save the logs chosen, with what is known of the phone, into a
     /// folder of their own in internal storage or the temporary folder,
     /// saying where with [`App::report`].
-    ExportLogs { recovery: bool, kernel: bool, storage: bool },
+    ExportLogs { logs: Vec<Log>, storage: bool },
+    /// Look which of the logs that are not always there the phone has
+    /// now, telling with [`App::set_log_sources`].
+    ReadLogSources,
     /// Back up the parts ticked, by their place in [`BACKUP_PARTS`], into
-    /// a folder of their own in `place`, telling how it goes with
+    /// a folder of their own in `place`, called `name` with `note` noted of
+    /// it where they were typed, telling how it goes with
     /// [`App::backup_started`], [`App::backup_plan`], [`App::backup_at`]
     /// and [`App::backup_ended`].
-    Backup { parts: [bool; 5], place: Place, compress: bool, verify: bool },
+    Backup { parts: [bool; 5], place: Place, compress: bool, verify: bool, name: Option<String>, note: Option<String> },
     /// Restore the parts ticked of the backup in the folder `name` of
     /// `place`, telling how it goes as a backup does.
     Restore { place: Place, name: String, parts: [bool; 5] },
@@ -574,6 +665,10 @@ pub enum Effect {
     /// Delete the backup in the folder `name` of `place`, telling how it
     /// went with [`App::backup_deleted`].
     DeleteBackup { place: Place, name: String },
+    /// Call the backup in the folder `folder` of `place` `name` and note
+    /// `note` of it, either none for a backup with none, telling how it
+    /// went with [`App::backup_named`]. Its folder keeps its name.
+    NameBackup { place: Place, folder: String, name: Option<String>, note: Option<String> },
     /// Stop the backup under way, or the check before a restore.
     StopBackup,
     /// Read where the update stands, telling it with [`App::set_update`].
@@ -629,10 +724,58 @@ enum Drag {
     /// Scrolling a terminal's screen back through what the shell wrote, or
     /// the editor's text, `carry` being the part of a row not yet scrolled.
     History { last: f32, carry: f32, pitch: f32 },
+    /// Moving an end of the editor's selection by its handle: how far the
+    /// finger is from the middle of the row's end it holds, where the
+    /// finger is on the page, and when the text next scrolls under a
+    /// finger held past the card's first or last row.
+    Handle { off: (f32, f32), at: (f32, f32), next: u64 },
+    /// Dragging the mark that shows how far down its text the editor's
+    /// view stands, held `grab` below the mark's top.
+    Thumb { grab: f32 },
+    /// Moving a field's cursor along its text: the field as the page
+    /// showed it when the finger came down, where the finger is across
+    /// the page, which way the field has text out of sight past the end
+    /// the finger is beyond (true for before what it shows), and when
+    /// the cursor next moves on a character that way.
+    Caret { field: widgets::TextBox, x: f32, past: Option<bool>, next: u64 },
     Pattern,
     /// A finger that landed just after the panel lit; nothing it does
     /// counts until it lifts.
     Waking,
+}
+
+/// A finger on a key of the on-screen keyboard or of the row above it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct KeyHold {
+    finger: u32,
+    /// The key, where on the glass it answered as the finger came down,
+    /// and the page it is on.
+    action: Action,
+    rect: Rect,
+    screen: Screen,
+    /// Where the finger came down, and the screen edge it came down at
+    /// (true for the left one) while a swipe in from there goes back.
+    x: f32,
+    y: f32,
+    edge: Option<bool>,
+    stage: KeyStage,
+}
+
+/// How far a key under a finger has come.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum KeyStage {
+    /// To type as the finger lifts, or as another finger comes down on a
+    /// key; a key that repeats types at `repeat` with the finger still on
+    /// it.
+    Waiting { repeat: Option<u64> },
+    /// A key that repeats, held long enough: it types again at `next`.
+    Repeating { next: u64 },
+    /// Shift or Ctrl held down for the keys other fingers type: whether it
+    /// was on as the finger came down, and whether a key has been typed
+    /// with it.
+    Modifier { was: bool, chorded: bool },
+    /// Nothing more comes of it: it has typed, or the finger slid off it.
+    Spent,
 }
 
 /// Where the keys are on a page.
@@ -715,9 +858,19 @@ const BEHIND_DIM: f32 = 0.47;
 /// The most lines of what an install script shows that its page keeps,
 /// the latest; the log keeps them all.
 const SCRIPT_LINES: usize = 500;
-/// How long a finger rests on an entry before it counts as held, as the
-/// system's long press does.
+/// How long a finger rests on an entry, or on the editor's text, before
+/// it counts as held, as the system's long press does.
 const LONG_PRESS_MS: u64 = 400;
+/// A second tap on the editor's text this soon after the first, and this
+/// near it, selects the word there.
+const DOUBLE_TAP_MS: u64 = 300;
+const DOUBLE_TAP_DP: f32 = 16.0;
+/// How often the editor's text scrolls a row under a handle of the
+/// selection held past the card's first or last row.
+const HANDLE_SCROLL_MS: u64 = 60;
+/// How often a field's cursor moves on a character under a finger held
+/// past the end of the field, where the field has text out of sight.
+const CARET_CREEP_MS: u64 = 60;
 /// A finger lifted slower than this, in dp per second, leaves the page
 /// where it is.
 const MIN_FLING_DP: f32 = 50.0;
@@ -778,7 +931,8 @@ const BACKLIGHT_STEP_MS: u64 = 8;
 /// screen an install just lit, should not act. Android's double-tap window.
 const WAKE_GUARD_MS: u64 = 400;
 /// A volume key held this long moves the light again, then once every
-/// [`REPEAT_MS`], as the system repeats a key held.
+/// [`REPEAT_MS`], as the system repeats a key held; a key of the on-screen
+/// keyboard that erases or moves the cursor types again at the same pace.
 const REPEAT_DELAY_MS: u64 = 400;
 const REPEAT_MS: u64 = 50;
 /// The power key and volume down pressed within this long of each other
@@ -1080,6 +1234,12 @@ fn keyboard_strip(t: &Theme, frame: &Frame) -> (Canvas, i32) {
     (strip, top)
 }
 
+/// A page's title drawn large and drawn for the bar, each with its blurred
+/// versions as they are needed, and what the two were drawn for: the
+/// words, the dark theme, and how many round buttons the bar's makes room
+/// for.
+type Titles = ((Cow<'static, str>, bool, usize), Blurs, Blurs);
+
 pub struct App {
     pub state: State,
     /// The pages open, the one shown last: each with how far it is
@@ -1115,10 +1275,9 @@ pub struct App {
     /// next rows to be drawn on.
     drawn: Vec<(usize, Canvas)>,
     spare: Vec<Canvas>,
-    /// The current page's large and bar titles, for their words and the
-    /// theme, with their blurred versions as they are needed. A page can
-    /// change its title in place, as work on files does once it ends.
-    titles: Option<((&'static str, bool), Blurs, Blurs)>,
+    /// The current page's large and bar titles. A page can change its
+    /// title in place, as work on files does once it ends.
+    titles: Option<Titles>,
     /// The icon and words of the current page's folding search bar, for
     /// its words and the theme.
     search_words: Option<((&'static str, bool), Canvas)>,
@@ -1130,13 +1289,29 @@ pub struct App {
     /// The folder the terminal page's shell last started in, where Enter
     /// starts it again once it has ended.
     shell_folder: String,
-    /// When leaving the editor with its changes unsaved was last warned
-    /// of: going back again while the warning shows leaves without them.
-    unsaved_warned: Option<u64>,
+    /// How wide a cell of the editor's text is, measured as a file opens.
+    text_cell: f32,
+    /// When and where on the page the editor's text was last tapped, and
+    /// the row and column of the text there: a second tap there soon
+    /// after selects the word.
+    last_tap: Option<(u64, f32, f32, usize, f32)>,
+    /// The file the editor shows is being saved to be left: once it is
+    /// written, its page goes.
+    leaving_saved: bool,
     /// The About page field's dither, made for the screen once.
     dither: Option<glow::Dither>,
     toast: Option<(String, u64)>,
     drag: Drag,
+    /// The field the finger `drag` follows came down on, as the page
+    /// showed its text then.
+    field: Option<widgets::TextBox>,
+    /// The finger `drag` follows: the first to come down anywhere but on a
+    /// key of the on-screen keyboard, until it lifts. The page follows it
+    /// alone; fingers beside it only type.
+    finger: Option<u32>,
+    /// The fingers on keys of the on-screen keyboard and of the row above
+    /// it, each with its own key, in the order they came down.
+    key_holds: Vec<KeyHold>,
     tracker: Tracker,
     /// The page gliding on after a flick.
     fling: Option<Fling>,
@@ -1157,6 +1332,10 @@ pub struct App {
     /// rendered, the bar and its title stand as its scroll has them,
     /// without easing in or out.
     snap: bool,
+    /// The row of the page's list that touching does this to comes into
+    /// view once the page is rendered: a folder just made, in the folder
+    /// listed again.
+    bring: Option<Action>,
     /// The About page's moving field, while that page shows.
     glow: Option<GlowClock>,
     /// The terminal page's shell, from when it is first opened; it goes on
@@ -1255,10 +1434,15 @@ impl App {
             chip: None,
             button_chip: None,
             shell_folder: "/".into(),
-            unsaved_warned: None,
+            text_cell: 0.0,
+            last_tap: None,
+            leaving_saved: false,
             dither: None,
             toast: None,
             drag: Drag::Idle,
+            field: None,
+            finger: None,
+            key_holds: Vec::new(),
             tracker: Tracker::default(),
             fling: None,
             glide: None,
@@ -1268,6 +1452,7 @@ impl App {
             title: title_fade(hero),
             bar: bar_fade(hero),
             snap: false,
+            bring: None,
             glow: None,
             term: None,
             display_on: true,
@@ -1403,8 +1588,8 @@ impl App {
 
     /// When time next has to pass through [`App::tick`]: at once while
     /// something on the lit screen moves on its own, a frame on while the
-    /// backlight eases, else when a shown message should disappear or the
-    /// panel should dim or go off.
+    /// backlight eases, else when a key held types again, a shown message
+    /// should disappear or the panel should dim or go off.
     pub fn deadline(&self, now: u64) -> Option<u64> {
         let sliding = matches!(self.button, Some((_, Press::Slide { .. }))) && self.state.confirm < 1.0;
         let moving = self.display_on
@@ -1430,6 +1615,9 @@ impl App {
         let easing = self.bright.moving(now).then_some(now + BACKLIGHT_STEP_MS);
         let held = match self.drag {
             Drag::Press { action: Some(Action::OpenEntry(_)), at, .. } => Some(at + LONG_PRESS_MS),
+            Drag::Press { action: None, at, .. } if self.screen() == Screen::Editor => Some(at + LONG_PRESS_MS),
+            Drag::Handle { at, off, next } if self.handle_past(off, at).is_some() => Some(next),
+            Drag::Caret { past: Some(_), next, .. } => Some(next),
             _ => None,
         };
         let repeat = match self.button {
@@ -1440,7 +1628,7 @@ impl App {
         let blink = self.blink_at(now).filter(|_| self.display_on).map(|(_, next)| next);
         let chord = self.chord.map(|(_, at)| at + CHORD_MS);
         let sidebar = self.split.as_ref().filter(|_| self.split_active()).and_then(|sp| sp.has_deadline(now));
-        [self.toast.as_ref().map(|t| t.1), easing, self.idle_due(), held, repeat, blink, darkens, chord, sidebar]
+        [self.toast.as_ref().map(|t| t.1), easing, self.idle_due(), held, repeat, self.key_repeat_due(), blink, darkens, chord, sidebar]
             .into_iter()
             .flatten()
             .min()
@@ -1483,6 +1671,31 @@ impl App {
         {
             self.drag = Drag::Held;
             fx.extend(self.held_entry(i));
+        }
+        // The editor's text held long enough has the word under the finger
+        // selected, with a tap of the motor.
+        if let Drag::Press { action: None, x, y, at, .. } = self.drag
+            && self.screen() == Screen::Editor
+            && now >= at + LONG_PRESS_MS
+        {
+            self.drag = Drag::Held;
+            fx.extend(self.held_text(x, y));
+        }
+        // A handle of the selection held past the card's first or last row
+        // scrolls the text under it, a row at a time.
+        if let Drag::Handle { off, at, next } = self.drag
+            && now >= next
+            && let Some(rows) = self.handle_past(off, at)
+        {
+            self.drag = Drag::Handle { off, at, next: now + HANDLE_SCROLL_MS };
+            self.pull_handle(rows, off, at);
+        }
+        // A field's cursor held past the end of the field moves on through
+        // the text out of sight there, a character at a time.
+        if let Drag::Caret { past: Some(_), next, .. } = self.drag
+            && now >= next
+        {
+            self.creep_caret(now);
         }
         if let Some((key, Press::Power { spot: Spot { stop: Stop::Hit(Action::OpenEntry(i)), .. }, at, .. })) = self.button
             && now >= at + LONG_PRESS_MS
@@ -1570,6 +1783,10 @@ impl App {
             self.button = Some((key, Press::Volume { down, next: now + REPEAT_MS }));
             fx.extend(self.volume(down, now));
         }
+        // A key of the on-screen keyboard that repeats, held long enough,
+        // types again and again.
+        fx.extend(self.repeat_key(now));
+        self.show_held();
         if let Some((_, _, s)) = self.cue {
             self.dirty = true;
             if s.at(now).1 {

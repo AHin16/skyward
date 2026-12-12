@@ -86,7 +86,13 @@ assert '    start phoenix_recovery\n' not in init
 assert '    start recovery\n' in init
 assert 'service recovery /system/bin/recovery\n    disabled\n' in init
 assert 'service phoenix_recovery /system/bin/phoenix_recovery\n    disabled\n' in init
+assert 'setprop sys.usb.config adb' not in init, 'stock init opens ADB before recovery reads the setting'
+assert 'on property:sys.usb.config=adb\n    start adbd\n' in init
+assert 'on property:sys.usb.config=sideload && property:sys.usb.ffs.ready=1' in init
+assert 'on property:sys.usb.config=fastboot\n    start fastbootd\n' in init
 mtp = files['system/etc/init/skyward-mtp.rc'][3].decode(); assert 'sys.usb.config_disable' not in mtp
+for config in ('mtp', 'mtp,adb'):
+    assert f'on property:sys.usb.config={config} &&' in mtp, f'missing {config} USB rule'
 props = files['prop.default'][3].decode(); assert 'ro.product.device='+expected_device+'\n' in props
 assert 'ro.build.version.release=' not in props
 changed = {'system/bin/recovery', 'prop.default', 'system/etc/init/hw/init.rc'} | {'system/bin/'+n for n in ('7za','avbctl','resetprop','unzip','zstd')}
